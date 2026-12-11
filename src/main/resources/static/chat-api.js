@@ -202,7 +202,7 @@ function toolRow(tool) {
     title.appendChild(name);
     const sourceBadge = document.createElement('span');
     sourceBadge.className = 'tool-source-badge';
-    sourceBadge.textContent = toolSourceLabel(tool.name);
+    sourceBadge.textContent = toolSourceLabel(tool.name, tool.sourceType);
     title.appendChild(sourceBadge);
     if (tool.dangerous) {
         const badge = document.createElement('span');
@@ -301,8 +301,10 @@ const collapsedToolGroups = new Set(
 /* 内置工具按名称前缀再分一层，避免全部堆在一个分组里 */
 function builtinGroupOf(name) {
     if (name.startsWith('memory')) return { key: 'builtin:memory', label: '内置 · 记忆' };
-    if (name.startsWith('todo')) return { key: 'builtin:todo', label: '内置 · 待办' };
-    if (name.startsWith('subagent') || name.startsWith('skill')) {
+    if (name.startsWith('task') || name.startsWith('todo')) {
+        return { key: 'builtin:todo', label: '内置 · 待办' };
+    }
+    if (name.startsWith('agent') || name.startsWith('subagent') || name.includes('skill')) {
         return { key: 'builtin:agent', label: '内置 · 智能体' };
     }
     if (/^(session|workspace|file|shell|web)/.test(name)) {
@@ -319,25 +321,28 @@ function toolGroupOf(tool, sources) {
     if (source && source.rank === 1) {
         return { key: 'local', label: '本地 API' };
     }
+    if (tool.sourceType === 'business') {
+        return { key: 'business', label: '业务工具' };
+    }
     return builtinGroupOf(tool.name);
 }
 
-function toolSourceKey(name) {
-    const source = toolCache.sources.get(name);
-    if (!source) return 'builtin';
+function toolSourceKey(tool) {
+    const source = toolCache.sources.get(tool.name);
+    if (!source) return tool.sourceType === 'business' ? 'business' : 'builtin';
     return source.rank === 0 ? 'mcp' : 'local';
 }
 
-function toolSourceLabel(name) {
+function toolSourceLabel(name, sourceType) {
     const source = toolCache.sources.get(name);
-    if (!source) return '内置';
+    if (!source) return sourceType === 'business' ? '业务' : '内置';
     return source.rank === 0 ? source.source : '本地 API';
 }
 
 function toolMatches(tool) {
     if (toolFilter === 'dangerous' && !tool.dangerous) return false;
     if (toolFilter === 'normal' && tool.dangerous) return false;
-    if (toolSourceFilter !== 'all' && toolSourceKey(tool.name) !== toolSourceFilter) return false;
+    if (toolSourceFilter !== 'all' && toolSourceKey(tool) !== toolSourceFilter) return false;
     if (!toolQuery) return true;
     return `${tool.name} ${tool.description || ''}`.toLowerCase().includes(toolQuery);
 }
@@ -426,7 +431,7 @@ function sortTools(tools) {
 
 function updateToolSummary() {
     const tools = toolCache.tools;
-    const sourceKeys = new Set(tools.map(tool => toolSourceKey(tool.name)));
+    const sourceKeys = new Set(tools.map(toolSourceKey));
     const dangerousCount = tools.filter(tool => tool.dangerous).length;
     $('tool-total').textContent = String(tools.length);
     $('tool-danger-count').textContent = String(dangerousCount);

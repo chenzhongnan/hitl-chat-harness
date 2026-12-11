@@ -623,6 +623,8 @@ public class AgentService {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("name", toolName);
             item.put("description", description);
+            // 共享 Toolkit 中的工具视为业务工具；仅由 Harness 注入的视为内置工具
+            item.put("sourceType", toolkit.getTool(toolName) != null ? "business" : "builtin");
             item.put("dangerous", dangerousToolStore.isDangerous(toolName));
             toolInfo.add(item);
         });
