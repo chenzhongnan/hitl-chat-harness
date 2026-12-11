@@ -37,8 +37,8 @@ public class TruckWideTools {
 
     @Tool(name = "truck_wide_get",
             description = "查询单台车辆的完整档案。用户提供 车辆ID/VIN/车架号/销售单号/订单号 任一精确标识时调用；"
-                    + "标识判断：订单号通常以 Q 开头（如 QXGQ、QZZQ 开头）；车架号/VIN 通常含 SP、LZZ 等字母数字串；"
-                    + "无法确定类型时优先按 cjh（车架号）传，不要猜成 orderCode。"
+                    + "标识判断：纯数字→truckId；8 位字母数字→车架号 cjh（如 SP839759）；17 位字母数字→VIN vin（如 LZZ1BAGB5SP839759）；"
+                    + "12 位字母数字→订单号 orderCode（如 QZZQ25010180）；销售单号→salesBillCode；仍不确定时向用户确认类型，不要猜。"
                     + "车架号、VIN 传原话即可（服务端自动去空格转大写）。返回车辆基本信息、各状态与关键时间轴。"
                     + "查不到时返回 404，如实告知用户即可，不要编造车辆信息。")
     public String truckWideGet(
@@ -155,8 +155,8 @@ public class TruckWideTools {
 
     @Tool(name = "truck_wide_stats",
             description = "分组统计：数量、金额汇总、分布、排名、按月趋势等聚合问题的首选工具。"
-                    + "筛选条件结构与 truck_wide_search 一致；group_by 传 1~3 个分组维度（逗号分隔）；"
-                    + "不传 group_by 时返回总台数。做趋势/按月统计时 group_by 用月份维度（如 real_sale_month），"
+                    + "筛选条件结构与 truck_wide_search 一致；groupBy 传 1~3 个分组维度（逗号分隔）；"
+                    + "不传 groupBy 时返回总台数。做趋势/按月统计时 groupBy 用月份维度（如 real_sale_month），"
                     + "dateField 必须选同一业务轴（如实销趋势用 real_sale）。")
     public String truckWideStats(
             @ToolParam(name = "groupBy", required = false,

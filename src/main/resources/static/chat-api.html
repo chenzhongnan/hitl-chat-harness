@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>AgentScope · ChatEvent 流式对话</title>
-    <link rel="stylesheet" href="/chat.css?v=53">
+    <link rel="stylesheet" href="/chat.css?v=55">
     <style>
         .cursor { display: inline-block; width: 6px; height: 13px; background: #246a5b; vertical-align: text-bottom; animation: blink 1s steps(2) infinite; }
         @keyframes blink { 50% { opacity: 0; } }
@@ -291,19 +291,19 @@
                     <button type="button" class="tool-filter" data-filter="normal">普通</button>
                 </div>
                 <div class="tool-select-row">
-                    <select id="tool-source-filter" class="tool-select" aria-label="工具来源">
-                        <option value="all">全部来源</option>
-                        <option value="business">业务工具</option>
-                        <option value="mcp">MCP</option>
-                        <option value="local">本地 API</option>
-                        <option value="builtin">内置工具</option>
-                    </select>
                     <select id="tool-sort" class="tool-select" aria-label="工具排序">
                         <option value="source">按来源</option>
                         <option value="name">按名称</option>
                         <option value="dangerous">按标注</option>
                     </select>
                 </div>
+            </div>
+            <div id="tool-source-filters" class="tool-filters" role="group" aria-label="工具来源（可多选）">
+                <button type="button" class="tool-filter" data-source="all">全部来源</button>
+                <button type="button" class="tool-filter active" data-source="business">业务工具</button>
+                <button type="button" class="tool-filter active" data-source="mcp">MCP</button>
+                <button type="button" class="tool-filter active" data-source="local">本地 API</button>
+                <button type="button" class="tool-filter" data-source="builtin">内置工具</button>
             </div>
         </div>
         <div class="tool-batch">
@@ -315,6 +315,6 @@
         </div>
     </div>
 </dialog>
-<script src="/chat-api.js?v=53" type="module"></script>
+<script src="/chat-api.js?v=55" type="module"></script>
 </body>
 </html>

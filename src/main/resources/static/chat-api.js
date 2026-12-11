@@ -291,7 +291,8 @@ function compareTools(a, b, sources) {
 /* 可用工具的分组、搜索与筛选状态 */
 let toolQuery = '';
 let toolFilter = 'all';
-let toolSourceFilter = 'all';
+// 工具来源多选：默认选中业务工具、MCP、本地 API；空集合表示全部来源
+let toolSourceFilters = new Set(['business', 'mcp', 'local']);
 let toolSort = 'source';
 let toolCache = { tools: [], sources: new Map() };
 const collapsedToolGroups = new Set(
@@ -342,7 +343,7 @@ function toolSourceLabel(name, sourceType) {
 function toolMatches(tool) {
     if (toolFilter === 'dangerous' && !tool.dangerous) return false;
     if (toolFilter === 'normal' && tool.dangerous) return false;
-    if (toolSourceFilter !== 'all' && toolSourceKey(tool) !== toolSourceFilter) return false;
+    if (toolSourceFilters.size && !toolSourceFilters.has(toolSourceKey(tool))) return false;
     if (!toolQuery) return true;
     return `${tool.name} ${tool.description || ''}`.toLowerCase().includes(toolQuery);
 }
@@ -1157,8 +1158,21 @@ $('tool-filters').onclick = (event) => {
     });
     renderToolGroups();
 };
-$('tool-source-filter').onchange = (event) => {
-    toolSourceFilter = event.target.value;
+$('tool-source-filters').onclick = (event) => {
+    const button = event.target.closest('.tool-filter');
+    if (!button) return;
+    const source = button.dataset.source;
+    if (source === 'all') {
+        toolSourceFilters.clear();
+    } else if (toolSourceFilters.has(source)) {
+        toolSourceFilters.delete(source);
+    } else {
+        toolSourceFilters.add(source);
+    }
+    $('tool-source-filters').querySelectorAll('.tool-filter').forEach(item => {
+        const isAll = item.dataset.source === 'all';
+        item.classList.toggle('active', isAll ? toolSourceFilters.size === 0 : toolSourceFilters.has(item.dataset.source));
+    });
     renderToolGroups();
 };
 $('tool-sort').onchange = (event) => {

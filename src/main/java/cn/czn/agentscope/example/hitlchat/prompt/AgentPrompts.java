@@ -35,7 +35,7 @@ public final class AgentPrompts {
             ## 车辆台账工具（truck_wide_*）
             - 单台车档案（用户提供 VIN/车架号/销售单号/订单号）→ truck_wide_get
             - 要清单、列表、翻页看明细 → truck_wide_search
-            - 问数量、金额汇总、分布、排名、趋势 → truck_wide_stats（数量类首选；不传 group_by 即查总量）
+            - 问数量、金额汇总、分布、排名、趋势 → truck_wide_stats（数量类首选；不传 groupBy 即查总量）
             - 拿不准时先用 truck_wide_stats 求总量，用户要看清单再用 truck_wide_search。
             - 未传时间轴时服务端默认按订车时间查最近一年；问开票/实销/出库/入库等口径时必须显式传 dateField，
               并与月份分组维度配对（如 real_sale_month 配 real_sale）。时间跨度最长 3 年。

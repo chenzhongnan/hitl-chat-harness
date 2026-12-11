@@ -93,7 +93,7 @@ main {
   grid-template-columns:320px minmax(320px,1fr);
 }
 aside {
-  padding:16px 14px;
+  padding:12px 14px;
   border-right:1px solid #e1e6ec;
 }
 aside>button {
@@ -104,6 +104,10 @@ label {
   margin:14px 0 6px;
   color:#647184;
   font-size:12px;
+}
+/* 左侧栏模块内标签更紧凑 */
+aside label {
+  margin:10px 0 4px;
 }
 select {
   width:100%;
@@ -119,7 +123,7 @@ option {
 .session-actions {
   display:flex;
   gap:6px;
-  margin-top:6px;
+  margin-top:4px;
 }
 .session-actions button {
   flex:1;
@@ -132,9 +136,9 @@ option {
   background:#fdf3f2;
 }
 .guide {
-  margin-top:14px;
+  margin-top:10px;
   border-top:1px solid #dce3e9;
-  padding-top:10px;
+  padding-top:8px;
 }
 h2 {
   font-size:13px;
@@ -145,11 +149,14 @@ h2 {
   width:100%;
   text-align:left;
   font-size:12px;
-  margin-bottom:6px;
+  margin-bottom:4px;
 }
 .guide p,.hint,.model {
   color:#798492;
   font-size:12px;
+}
+.guide p,.model {
+  margin:4px 0;
 }
 .guide>summary {
   cursor:pointer;
@@ -169,7 +176,7 @@ h2 {
   font-weight:400;
 }
 .guide[open]>summary {
-  margin-bottom:8px;
+  margin-bottom:6px;
 }
 .guide[open]>summary::after {
   content:'-';
@@ -1043,15 +1050,15 @@ pre {
 .tool-summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-  margin-bottom: 8px;
+  gap: 4px;
+  margin-bottom: 6px;
 }
 .tool-summary-item {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 1px;
-  padding: 7px 4px;
+  padding: 5px 4px;
   border: 1px solid #e1eae7;
   border-radius: 9px;
   background: #f7faf9;
@@ -1351,7 +1358,7 @@ pre {
 /* MCP 服务列表 */
 .mcp-add {
   width: 100%;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
   font-size: 12px;
 }
 .mcp-list {
