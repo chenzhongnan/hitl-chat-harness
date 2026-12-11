@@ -1,0 +1,2566 @@
+const $ = id => document.getElementById(id);
+
+let sessionId = crypto.randomUUID();
+const DEFAULT_USER_ID = 'default';
+let userId = DEFAULT_USER_ID;
+
+/**
+ * 解析 JWT payload 中的 user_name；token 缺失、格式错误或没有该字段时返回空串。
+ */
+function userNameFromToken(token) {
+    if (!token) return '';
+    const parts = String(token).split('.');
+    if (parts.length !== 3) return '';
+    try {
+        const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = base64.padEnd(base64.length + (4 - base64.length % 4) % 4, '=');
+        const bytes = Uint8Array.from(atob(padded), char => char.charCodeAt(0));
+        const payload = JSON.parse(new TextDecoder().decode(bytes));
+        const name = payload.user_name ?? payload.username;
+        return typeof name === 'string' ? name.trim() : '';
+    } catch (error) {
+        return '';
+    }
+}
+
+/**
+ * 优先使用 auth_config 中「一线通」Token 解析出的 user_name 作为 userId，
+ * 取不到时回退默认值 default。
+ */
+async function resolveUserId() {
+    userId = DEFAULT_USER_ID;
+    try {
+        const response = await fetch('/api/auth-config');
+        if (!response.ok) return;
+        const configs = await response.json();
+        const preferred = configs.find(item => item?.category === '一线通');
+        const ordered = preferred ? [preferred, ...configs.filter(item => item !== preferred)] : configs;
+        for (const config of ordered) {
+            const name = userNameFromToken(config?.token);
+            if (name) {
+                userId = name;
+                return;
+            }
+        }
+    } catch (error) {
+        console.error('从 Token 解析 userId 失败', error);
+    }
+}
+let streaming = false;
+let interruptRequested = false;
+let eventCount = 0;
+let toolCount = 0;
+// 由 /api/getTools 返回的危险工具集合，用于列表标识与工具卡片标识
+const dangerousTools = new Set();
+
+function setStatus(text, error = false) {
+    $('status').textContent = text;
+    $('status').classList.toggle('error', error);
+    $('state').textContent = text;
+}
+
+function setSession() {
+    $('session-label').textContent = sessionId.slice(0, 8);
+    $('session-desc').textContent = `session ${sessionId.slice(0, 8)} · POST /api/chat`;
+}
+
+setSession();
+
+let sessions = [];
+
+async function fetchSessions() {
+    try {
+        const response = await fetch(`/api/session/sessionList?userId=${encodeURIComponent(userId)}`);
+        if (!response.ok) return [];
+        return await response.json();
+    } catch (error) {
+        console.error('会话列表加载失败', error);
+        return [];
+    }
+}
+
+async function refreshSessions() {
+    sessions = await fetchSessions();
+    renderHistory();
+}
+
+function renderHistory() {
+    const select = $('history');
+    select.replaceChildren();
+    if (!sessions.length) {
+        const option = document.createElement('option');
+        option.textContent = '暂无历史会话';
+        option.disabled = true;
+        select.appendChild(option);
+        select.selectedIndex = -1;
+        return;
+    }
+    for (const conversation of sessions) {
+        const option = document.createElement('option');
+        const time = conversation.updatedAt
+            ? new Date(conversation.updatedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+            : '—';
+        option.value = conversation.sessionId;
+        option.textContent = `${conversation.title || '新对话'} · ${conversation.messages} 条 · ${time}`;
+        select.appendChild(option);
+    }
+    if (sessions.some(item => item.sessionId === sessionId)) {
+        select.value = sessionId;
+    } else {
+        select.selectedIndex = -1;
+    }
+}
+
+async function fetchSessionHistory(id) {
+    try {
+        const response = await fetch(`/api/session/sessionHistory?userId=${encodeURIComponent(userId)}&sessionId=${encodeURIComponent(id)}`);
+        if (!response.ok) return [];
+        return await response.json();
+    } catch (error) {
+        console.error('会话历史加载失败', error);
+        return [];
+    }
+}
+
+async function openConversation(id) {
+    if (!id || streaming) return;
+    sessionId = id;
+    setSession();
+    $('messages').replaceChildren();
+    $('trace').replaceChildren();
+    eventCount = 0;
+    toolCount = 0;
+    $('count').textContent = '0';
+    $('tools').textContent = '0';
+    // 历史只从服务端会话存储读取
+    const items = await fetchSessionHistory(id);
+    for (const item of items) {
+        const user = item.role === 'user' || item.role === '你';
+        mdSet(message(user ? '你' : '助手', user ? 'user' : 'assistant'), item.text);
+    }
+    if (!items.length) {
+        $('messages').appendChild(emptyState());
+    }
+    // 页面刷新后恢复等待确认的危险工具卡片
+    let hasPending = false;
+    try {
+        const pendingResponse = await fetch(
+            `/api/chat/pending?userId=${encodeURIComponent(userId)}&sessionId=${encodeURIComponent(id)}`);
+        if (pendingResponse.ok) {
+            const pending = await pendingResponse.json();
+            if (pending.length) {
+                confirmCard(pending);
+                hasPending = true;
+            }
+        }
+    } catch (error) {
+        console.error('待确认工具加载失败', error);
+    }
+    $('history').value = id;
+    setStatus(hasPending ? '等待危险工具确认…'
+        : (items.length ? '已载入服务端历史' : '该会话暂无消息'));
+    $('messages').scrollTop = $('messages').scrollHeight;
+}
+
+$('history').onchange = event => openConversation(event.target.value);
+resolveUserId().finally(refreshSessions);
+
+$('model-select').onchange = () => localStorage.setItem('chat-api.model', $('model-select').value);
+const savedModel = localStorage.getItem('chat-api.model');
+if (savedModel) {
+    $('model-select').value = savedModel;
+}
+
+function toolItem(text, placeholder = false) {
+    const item = document.createElement('li');
+    if (placeholder) item.className = 'placeholder';
+    item.textContent = text;
+    return item;
+}
+
+function toolRow(tool) {
+    const item = document.createElement('li');
+    item.className = 'tool-row';
+    if (tool.dangerous) item.classList.add('dangerous');
+    // 危险勾选框放在工具名前面；勾选后整张卡片切换为红色主题
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'danger-checkbox';
+    checkbox.checked = Boolean(tool.dangerous);
+    checkbox.dataset.toolName = tool.name;
+    checkbox.title = '勾选后，调用该工具前需要用户确认';
+    checkbox.setAttribute('aria-label', `将 ${tool.name} 标记为危险工具`);
+    checkbox.onchange = () => toggleDangerous(checkbox);
+    item.appendChild(checkbox);
+
+    const title = document.createElement('div');
+    title.className = 'tool-row-title';
+    const name = document.createElement('span');
+    name.className = 'tool-row-name';
+    name.textContent = tool.name;
+    name.title = tool.name;
+    title.appendChild(name);
+    const sourceBadge = document.createElement('span');
+    sourceBadge.className = 'tool-source-badge';
+    sourceBadge.textContent = toolSourceLabel(tool.name);
+    title.appendChild(sourceBadge);
+    if (tool.dangerous) {
+        const badge = document.createElement('span');
+        badge.className = 'danger-badge';
+        badge.textContent = '危险';
+        title.appendChild(badge);
+    }
+    item.appendChild(title);
+    if (tool.description) {
+        const desc = document.createElement('span');
+        desc.className = 'tool-row-desc';
+        desc.textContent = tool.description;
+        desc.title = tool.description;
+        item.appendChild(desc);
+    }
+    return item;
+}
+
+/**
+ * 勾选/取消勾选危险工具并保存到服务端；失败时回滚勾选与卡片主题。
+ */
+async function toggleDangerous(checkbox) {
+    const toolName = checkbox.dataset.toolName;
+    const dangerous = checkbox.checked;
+    const row = checkbox.closest('.tool-row');
+    // 立即反馈卡片主题，保存成功后再以服务端清单重新渲染
+    row?.classList.toggle('dangerous', dangerous);
+    checkbox.disabled = true;
+    try {
+        const response = await fetch('/api/tools/dangerous', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ toolName, dangerous })
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        await loadTools();
+        setStatus(`已将 ${toolName} 标记为${dangerous ? '危险' : '普通'}工具`);
+    } catch (error) {
+        checkbox.checked = !dangerous;
+        row?.classList.toggle('dangerous', !dangerous);
+        console.error('危险工具设置失败', error);
+        setStatus(`危险工具设置失败：${error.message}`, true);
+    } finally {
+        checkbox.disabled = false;
+    }
+}
+
+/* 工具来源索引：MCP 工具按所属服务名、本地 API 工具按配置名归类，用于排序 */
+async function loadToolSources() {
+    const sources = new Map();
+    try {
+        const response = await fetch('/api/mcp');
+        if (response.ok) {
+            for (const server of await response.json()) {
+                for (const toolName of server.tools || []) {
+                    sources.set(toolName, { rank: 0, source: server.name });
+                }
+            }
+        }
+    } catch (error) {
+        console.error('MCP 工具来源加载失败', error);
+    }
+    try {
+        const response = await fetch('/api/local-tools');
+        if (response.ok) {
+            for (const tool of await response.json()) {
+                sources.set(tool.name, { rank: 1, source: tool.name });
+            }
+        }
+    } catch (error) {
+        console.error('本地 API 工具来源加载失败', error);
+    }
+    return sources;
+}
+
+/* 排序规则：MCP 服务名 → 本地 API 名 → 内置工具，同级按工具名 */
+function compareTools(a, b, sources) {
+    const sourceA = sources.get(a.name) || { rank: 2, source: '' };
+    const sourceB = sources.get(b.name) || { rank: 2, source: '' };
+    if (sourceA.rank !== sourceB.rank) return sourceA.rank - sourceB.rank;
+    const bySource = sourceA.source.localeCompare(sourceB.source, 'zh-CN');
+    if (bySource !== 0) return bySource;
+    return a.name.localeCompare(b.name, 'en');
+}
+
+/* 可用工具的分组、搜索与筛选状态 */
+let toolQuery = '';
+let toolFilter = 'all';
+let toolSourceFilter = 'all';
+let toolSort = 'source';
+let toolCache = { tools: [], sources: new Map() };
+const collapsedToolGroups = new Set(
+    JSON.parse(localStorage.getItem('chat-api.collapsedToolGroups') || '[]')
+);
+
+/* 内置工具按名称前缀再分一层，避免全部堆在一个分组里 */
+function builtinGroupOf(name) {
+    if (name.startsWith('memory')) return { key: 'builtin:memory', label: '内置 · 记忆' };
+    if (name.startsWith('todo')) return { key: 'builtin:todo', label: '内置 · 待办' };
+    if (name.startsWith('subagent') || name.startsWith('skill')) {
+        return { key: 'builtin:agent', label: '内置 · 智能体' };
+    }
+    if (/^(session|workspace|file|shell|web)/.test(name)) {
+        return { key: 'builtin:runtime', label: '内置 · 运行时' };
+    }
+    return { key: 'builtin:other', label: '内置 · 其它' };
+}
+
+function toolGroupOf(tool, sources) {
+    const source = sources.get(tool.name);
+    if (source && source.rank === 0) {
+        return { key: `mcp:${source.source}`, label: `MCP · ${source.source}` };
+    }
+    if (source && source.rank === 1) {
+        return { key: 'local', label: '本地 API' };
+    }
+    return builtinGroupOf(tool.name);
+}
+
+function toolSourceKey(name) {
+    const source = toolCache.sources.get(name);
+    if (!source) return 'builtin';
+    return source.rank === 0 ? 'mcp' : 'local';
+}
+
+function toolSourceLabel(name) {
+    const source = toolCache.sources.get(name);
+    if (!source) return '内置';
+    return source.rank === 0 ? source.source : '本地 API';
+}
+
+function toolMatches(tool) {
+    if (toolFilter === 'dangerous' && !tool.dangerous) return false;
+    if (toolFilter === 'normal' && tool.dangerous) return false;
+    if (toolSourceFilter !== 'all' && toolSourceKey(tool.name) !== toolSourceFilter) return false;
+    if (!toolQuery) return true;
+    return `${tool.name} ${tool.description || ''}`.toLowerCase().includes(toolQuery);
+}
+
+function toolPlaceholder(text) {
+    const item = document.createElement('div');
+    item.className = 'tool-placeholder';
+    item.textContent = text;
+    return item;
+}
+
+function toolGroupHeader(group, visibleCount) {
+    const section = document.createElement('section');
+    const collapsed = collapsedToolGroups.has(group.key);
+    section.className = collapsed ? 'tool-group collapsed' : 'tool-group';
+
+    const head = document.createElement('div');
+    head.className = 'tool-group-head';
+    head.setAttribute('role', 'button');
+    head.setAttribute('tabindex', '0');
+    head.setAttribute('aria-expanded', String(!collapsed));
+
+    const title = document.createElement('span');
+    title.className = 'tool-group-title';
+    title.textContent = group.label;
+    head.appendChild(title);
+
+    // 本组批量标注：可见工具全部已标危险时，按钮改为取消
+    const allDangerous = group.visible.every(tool => Boolean(tool.dangerous));
+    const batch = document.createElement('button');
+    batch.type = 'button';
+    batch.className = 'tool-group-batch';
+    batch.textContent = allDangerous ? '本组取消' : '本组标危险';
+    batch.title = allDangerous
+        ? `取消本组 ${group.visible.length} 个工具的危险标记`
+        : `将本组 ${group.visible.length} 个工具标记为危险`;
+    batch.onclick = (event) => {
+        event.stopPropagation();
+        batchSetDangerous(group.visible, !allDangerous);
+    };
+    head.appendChild(batch);
+
+    const count = document.createElement('span');
+    count.className = 'tool-group-count';
+    count.textContent = visibleCount === group.total
+        ? String(group.total)
+        : `${visibleCount}/${group.total}`;
+    head.appendChild(count);
+
+    const chevron = document.createElement('span');
+    chevron.className = 'tool-group-chevron';
+    chevron.textContent = '▾';
+    head.appendChild(chevron);
+
+    const toggle = () => {
+        const nextCollapsed = !section.classList.contains('collapsed');
+        section.classList.toggle('collapsed', nextCollapsed);
+        head.setAttribute('aria-expanded', String(!nextCollapsed));
+        if (nextCollapsed) collapsedToolGroups.add(group.key);
+        else collapsedToolGroups.delete(group.key);
+        localStorage.setItem('chat-api.collapsedToolGroups', JSON.stringify([...collapsedToolGroups]));
+    };
+    head.onclick = toggle;
+    head.onkeydown = (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            toggle();
+        }
+    };
+    section.appendChild(head);
+    return section;
+}
+
+function sortTools(tools) {
+    const ordered = [...tools];
+    if (toolSort === 'name') {
+        ordered.sort((a, b) => a.name.localeCompare(b.name, 'en'));
+    } else if (toolSort === 'dangerous') {
+        ordered.sort((a, b) => Number(Boolean(b.dangerous)) - Number(Boolean(a.dangerous))
+            || a.name.localeCompare(b.name, 'en'));
+    } else {
+        ordered.sort((a, b) => compareTools(a, b, toolCache.sources));
+    }
+    return ordered;
+}
+
+function updateToolSummary() {
+    const tools = toolCache.tools;
+    const sourceKeys = new Set(tools.map(tool => toolSourceKey(tool.name)));
+    const dangerousCount = tools.filter(tool => tool.dangerous).length;
+    $('tool-total').textContent = String(tools.length);
+    $('tool-danger-count').textContent = String(dangerousCount);
+    $('tool-source-count').textContent = String(sourceKeys.size);
+    $('tool-batch-info').textContent = `共 ${tools.length} 个工具 · 已标记危险 ${dangerousCount} 个`;
+    $('tool-panel-summary').textContent =
+        `共 ${tools.length} 个工具 · 危险 ${dangerousCount} 个 · ${sourceKeys.size} 个来源`;
+}
+
+async function batchSetDangerous(tools, dangerous) {
+    const targets = tools.filter(tool => Boolean(tool.dangerous) !== dangerous);
+    if (!targets.length) return;
+    try {
+        await Promise.all(targets.map(async tool => {
+            const response = await fetch('/api/tools/dangerous', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ toolName: tool.name, dangerous })
+            });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        }));
+        await loadTools();
+        setStatus(`已批量将 ${targets.length} 个工具标记为${dangerous ? '危险' : '普通'}工具`);
+    } catch (error) {
+        console.error('批量标注失败', error);
+        setStatus(`批量标注失败：${error.message}`, true);
+        await loadTools();
+    }
+}
+
+function renderToolGroups() {
+    const list = $('tool-list');
+    const { sources } = toolCache;
+    if (!toolCache.tools.length) {
+        list.replaceChildren(toolPlaceholder('暂无可用工具'));
+        return;
+    }
+    const groups = new Map();
+    for (const tool of sortTools(toolCache.tools)) {
+        const group = toolGroupOf(tool, sources);
+        if (!groups.has(group.key)) groups.set(group.key, { ...group, total: 0, visible: [] });
+        const entry = groups.get(group.key);
+        entry.total += 1;
+        if (toolMatches(tool)) entry.visible.push(tool);
+    }
+    const sections = [];
+    for (const group of groups.values()) {
+        if (!group.visible.length) continue;
+        const section = toolGroupHeader(group, group.visible.length);
+        const rows = document.createElement('ul');
+        rows.className = 'tool-group-list';
+        rows.append(...group.visible.map(toolRow));
+        section.appendChild(rows);
+        sections.push(section);
+    }
+    list.replaceChildren(...(sections.length ? sections : [toolPlaceholder('没有匹配的工具')]));
+}
+
+async function loadTools() {
+    try {
+        const [response, sources] = await Promise.all([
+            fetch('/api/getTools'),
+            loadToolSources()
+        ]);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const tools = await response.json();
+        dangerousTools.clear();
+        tools.filter(tool => tool.dangerous).forEach(tool => dangerousTools.add(tool.name));
+        toolCache = {
+            tools: tools.sort((a, b) => compareTools(a, b, sources)),
+            sources
+        };
+        updateToolSummary();
+        renderToolGroups();
+    } catch (error) {
+        console.error('getTools 加载失败', error);
+        $('tool-list').replaceChildren(toolPlaceholder(`工具加载失败：${error.message}`));
+    }
+}
+
+/* ==================== MCP 服务管理 ==================== */
+const MCP_TRANSPORT_LABEL = { stdio: 'STDIO', sse: 'SSE', http: 'HTTP' };
+
+function parseLines(text) {
+    return text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+}
+
+// 每行 KEY=VALUE，解析为对象
+function parsePairs(text) {
+    const result = {};
+    for (const line of parseLines(text)) {
+        const index = line.indexOf('=');
+        if (index <= 0) continue;
+        result[line.slice(0, index).trim()] = line.slice(index + 1).trim();
+    }
+    return result;
+}
+
+function mcpRow(server) {
+    const item = document.createElement('li');
+    item.className = 'mcp-row';
+
+    const title = document.createElement('div');
+    title.className = 'mcp-title';
+    const name = document.createElement('span');
+    name.className = 'mcp-name';
+    name.textContent = server.name;
+    name.title = server.name;
+    const badge = document.createElement('span');
+    badge.className = 'mcp-transport';
+    badge.textContent = (MCP_TRANSPORT_LABEL[server.transport] || server.transport)
+        + (server.category ? ` · ${server.category}` : '');
+    const state = document.createElement('span');
+    state.className = `mcp-state ${server.enabled ? 'on' : 'off'}`;
+    state.textContent = server.enabled ? '启用' : '停用';
+    title.append(name, badge, state);
+
+    const detail = document.createElement('span');
+    detail.className = 'mcp-detail';
+    detail.textContent = server.transport === 'stdio'
+        ? [server.command, ...(server.args || [])].filter(Boolean).join(' ')
+        : (server.url || '');
+    detail.title = detail.textContent;
+
+    const tools = [...(server.tools || [])].sort((a, b) => a.localeCompare(b, 'en'));
+    const meta = document.createElement('span');
+    meta.className = 'mcp-meta';
+    meta.textContent = !server.enabled
+        ? '未启用'
+        : (tools.length ? `${tools.length} 个工具` : '暂无已注册工具');
+
+    // 链接与工具个数同一行展示，链接过长时省略
+    const line = document.createElement('div');
+    line.className = 'mcp-line';
+    line.append(detail, meta);
+
+    const toolList = document.createElement('div');
+    toolList.className = 'mcp-tools';
+    toolList.hidden = true;
+    if (tools.length) {
+        for (const toolName of tools) {
+            const chip = document.createElement('code');
+            chip.textContent = toolName;
+            toolList.appendChild(chip);
+        }
+    } else {
+        const empty = document.createElement('span');
+        empty.className = 'mcp-tools-empty';
+        empty.textContent = server.enabled ? '该 MCP 当前没有可用工具' : 'MCP 已停用';
+        toolList.appendChild(empty);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'mcp-row-actions';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'mcp-toggle';
+    toggle.textContent = '查看工具';
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.onclick = () => {
+        const expand = toolList.hidden;
+        toolList.hidden = !expand;
+        toggle.textContent = expand ? '收起工具' : '查看工具';
+        toggle.setAttribute('aria-expanded', String(expand));
+    };
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'mcp-edit';
+    edit.textContent = '编辑';
+    edit.onclick = () => openMcpDialog(server);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'mcp-delete';
+    remove.textContent = '删除';
+    remove.title = '删除此 MCP 服务';
+    remove.onclick = () => deleteMcp(server);
+    actions.append(toggle, edit, remove);
+
+    item.append(title, line, toolList, actions);
+    return item;
+}
+
+async function loadMcps() {
+    const list = $('mcp-list');
+    try {
+        const response = await fetch('/api/mcp');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const servers = await response.json();
+        if (!servers.length) {
+            list.replaceChildren(toolItem('暂无 MCP 服务', true));
+            return;
+        }
+        list.replaceChildren(...servers.map(mcpRow));
+    } catch (error) {
+        console.error('MCP 列表加载失败', error);
+        list.replaceChildren(toolItem(`MCP 加载失败：${error.message}`, true));
+    }
+}
+
+function syncMcpFields() {
+    const stdio = $('mcp-transport').value === 'stdio';
+    for (const field of document.querySelectorAll('.mcp-fields')) {
+        field.hidden = (field.dataset.transport === 'stdio') !== stdio;
+    }
+}
+
+let editingMcpId = null;
+
+function pairsToText(pairs) {
+    return Object.entries(pairs || {}).map(([key, value]) => `${key}=${value}`).join('\n');
+}
+
+function openMcpDialog(server) {
+    $('mcp-form').reset();
+    $('mcp-error').hidden = true;
+    $('mcp-error').textContent = '';
+    editingMcpId = server && server.id != null ? server.id : null;
+    $('mcp-dialog-title').textContent = server ? '编辑 MCP 服务' : '添加 MCP 服务';
+    $('mcp-submit').textContent = server ? '保存修改' : '保存';
+    if (server) {
+        $('mcp-name').value = server.name || '';
+        $('mcp-transport').value = server.transport || 'stdio';
+        $('mcp-enabled').checked = server.enabled !== false;
+        $('mcp-retry').value = server.retryCount == null ? 3 : server.retryCount;
+        $('mcp-command').value = server.command || '';
+        $('mcp-args').value = (server.args || []).join('\n');
+        $('mcp-env').value = pairsToText(server.env);
+        $('mcp-url').value = server.url || '';
+        $('mcp-category').value = server.category || '';
+        $('mcp-query').value = pairsToText(server.queryParams);
+    } else {
+        $('mcp-transport').value = 'stdio';
+        $('mcp-enabled').checked = true;
+    }
+    syncMcpFields();
+    $('mcp-dialog').showModal();
+}
+
+async function submitMcp(event) {
+    event.preventDefault();
+    const errorBox = $('mcp-error');
+    errorBox.hidden = true;
+    const transport = $('mcp-transport').value;
+    const payload = {
+        name: $('mcp-name').value.trim(),
+        transport,
+        enabled: $('mcp-enabled').checked,
+        retryCount: Number($('mcp-retry').value)
+    };
+    if (transport === 'stdio') {
+        payload.command = $('mcp-command').value.trim();
+        payload.args = parseLines($('mcp-args').value);
+        payload.env = parsePairs($('mcp-env').value);
+    } else {
+        payload.url = $('mcp-url').value.trim();
+        payload.category = $('mcp-category').value;
+        payload.queryParams = parsePairs($('mcp-query').value);
+    }
+
+    $('mcp-submit').disabled = true;
+    const editing = editingMcpId !== null;
+    try {
+        const response = await fetch(editing ? `/api/mcp/${editingMcpId}` : '/api/mcp', {
+            method: editing ? 'PUT' : 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        $('mcp-dialog').close();
+        editingMcpId = null;
+        await Promise.all([loadMcps(), loadTools()]);
+        setStatus(editing ? `MCP ${payload.name} 已更新` : `MCP ${payload.name} 已添加`);
+    } catch (error) {
+        errorBox.textContent = `${editing ? '更新' : '添加'}失败：${error.message}`;
+        errorBox.hidden = false;
+    } finally {
+        $('mcp-submit').disabled = false;
+    }
+}
+
+async function deleteMcp(server) {
+    if (!confirm('是否删除此MCP服务？')) return;
+    try {
+        const response = await fetch(`/api/mcp/${server.id}`, { method: 'DELETE' });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        await Promise.all([loadMcps(), loadTools()]);
+        setStatus(`MCP ${server.name} 已删除`);
+    } catch (error) {
+        console.error('删除 MCP 失败', error);
+        setStatus(`删除 MCP 失败：${error.message}`, true);
+    }
+}
+
+/* ==================== 本地 API 工具管理 ==================== */
+
+function parseApiParams(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return [];
+    let parsed;
+    try {
+        parsed = JSON.parse(trimmed);
+    } catch (error) {
+        throw new Error(`参数定义不是合法的 JSON：${error.message}`);
+    }
+    if (!Array.isArray(parsed)) {
+        throw new Error('参数定义必须是 JSON 数组');
+    }
+    return parsed;
+}
+
+function apiParamsToText(params) {
+    return params && params.length ? JSON.stringify(params, null, 2) : '';
+}
+
+function apiRow(tool) {
+    const item = document.createElement('li');
+    item.className = 'mcp-row';
+
+    const title = document.createElement('div');
+    title.className = 'mcp-title';
+    const name = document.createElement('span');
+    name.className = 'mcp-name';
+    name.textContent = tool.name;
+    name.title = tool.name;
+    const badge = document.createElement('span');
+    badge.className = 'mcp-transport';
+    badge.textContent = (tool.method || 'GET') + (tool.category ? ` · ${tool.category}` : '');
+    const state = document.createElement('span');
+    state.className = `mcp-state ${tool.enabled ? 'on' : 'off'}`;
+    state.textContent = tool.enabled ? '启用' : '停用';
+    title.append(name, badge, state);
+
+    const detail = document.createElement('span');
+    detail.className = 'mcp-detail';
+    detail.textContent = tool.url || '';
+    detail.title = detail.textContent;
+
+    const params = tool.params || [];
+    const meta = document.createElement('span');
+    meta.className = 'mcp-meta';
+    meta.textContent = !tool.enabled
+        ? '未启用'
+        : (params.length ? `${params.length} 个参数` : '无参数');
+
+    const paramList = document.createElement('div');
+    paramList.className = 'mcp-tools';
+    paramList.hidden = true;
+    if (tool.description) {
+        const description = document.createElement('span');
+        description.className = 'mcp-api-desc';
+        description.textContent = tool.description;
+        paramList.appendChild(description);
+    }
+    for (const param of params) {
+        const chip = document.createElement('code');
+        chip.textContent = `${param.name}: ${param.type || 'string'}${param.required ? ' *' : ''}`;
+        chip.title = `${param.in || 'query'}${param.description ? ' · ' + param.description : ''}`;
+        paramList.appendChild(chip);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'mcp-row-actions';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'mcp-toggle';
+    toggle.textContent = '查看参数';
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.onclick = () => {
+        const expand = paramList.hidden;
+        paramList.hidden = !expand;
+        toggle.textContent = expand ? '收起参数' : '查看参数';
+        toggle.setAttribute('aria-expanded', String(expand));
+    };
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'mcp-edit';
+    edit.textContent = '编辑';
+    edit.onclick = () => openApiDialog(tool);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'mcp-delete';
+    remove.textContent = '删除';
+    remove.title = '删除此 API 工具';
+    remove.onclick = () => deleteApiTool(tool);
+    actions.append(toggle, edit, remove);
+
+    // 参数个数与操作按钮合并为一行，减少纵向占用
+    const line = document.createElement('div');
+    line.className = 'mcp-line api-line';
+    line.append(meta, actions);
+
+    item.append(title, detail, paramList, line);
+    return item;
+}
+
+async function loadApiTools() {
+    const list = $('api-list');
+    try {
+        const response = await fetch('/api/local-tools');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const tools = await response.json();
+        if (!tools.length) {
+            list.replaceChildren(toolItem('暂无本地 API 工具', true));
+            return;
+        }
+        list.replaceChildren(...tools.map(apiRow));
+    } catch (error) {
+        console.error('本地 API 列表加载失败', error);
+        list.replaceChildren(toolItem(`本地 API 加载失败：${error.message}`, true));
+    }
+}
+
+let editingApiId = null;
+
+function openApiDialog(tool) {
+    $('api-form').reset();
+    $('api-error').hidden = true;
+    $('api-error').textContent = '';
+    editingApiId = tool ? tool.id : null;
+    $('api-dialog-title').textContent = tool ? '编辑本地 API' : '添加本地 API';
+    $('api-submit').textContent = tool ? '保存修改' : '保存';
+    if (tool) {
+        $('api-name').value = tool.name || '';
+        $('api-description').value = tool.description || '';
+        $('api-method').value = tool.method || 'GET';
+        $('api-url').value = tool.url || '';
+        $('api-category').value = tool.category || '';
+        $('api-params').value = apiParamsToText(tool.params);
+        $('api-enabled').checked = tool.enabled !== false;
+    } else {
+        $('api-method').value = 'GET';
+        $('api-category').value = '一线通';
+        $('api-enabled').checked = true;
+    }
+    $('api-dialog').showModal();
+}
+
+async function submitApi(event) {
+    event.preventDefault();
+    const errorBox = $('api-error');
+    errorBox.hidden = true;
+    let params;
+    try {
+        params = parseApiParams($('api-params').value);
+    } catch (error) {
+        errorBox.textContent = error.message;
+        errorBox.hidden = false;
+        return;
+    }
+    const payload = {
+        name: $('api-name').value.trim(),
+        description: $('api-description').value.trim(),
+        method: $('api-method').value,
+        url: $('api-url').value.trim(),
+        category: $('api-category').value,
+        params,
+        enabled: $('api-enabled').checked
+    };
+
+    $('api-submit').disabled = true;
+    const editing = editingApiId !== null;
+    try {
+        const response = await fetch(editing ? `/api/local-tools/${editingApiId}` : '/api/local-tools', {
+            method: editing ? 'PUT' : 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        $('api-dialog').close();
+        editingApiId = null;
+        await Promise.all([loadApiTools(), loadTools()]);
+        setStatus(editing ? `API 工具 ${payload.name} 已更新` : `API 工具 ${payload.name} 已添加`);
+    } catch (error) {
+        errorBox.textContent = `${editing ? '更新' : '添加'}失败：${error.message}`;
+        errorBox.hidden = false;
+    } finally {
+        $('api-submit').disabled = false;
+    }
+}
+
+async function deleteApiTool(tool) {
+    if (!confirm('是否删除此 API 工具？')) return;
+    try {
+        const response = await fetch(`/api/local-tools/${tool.id}`, { method: 'DELETE' });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        await Promise.all([loadApiTools(), loadTools()]);
+        setStatus(`API 工具 ${tool.name} 已删除`);
+    } catch (error) {
+        console.error('删除 API 工具失败', error);
+        setStatus(`删除 API 工具失败：${error.message}`, true);
+    }
+}
+
+/* ==================== 管理 Token ==================== */
+
+function formatAuthExpiry(expiresAt) {
+    if (expiresAt == null) return '未知';
+    const date = new Date(expiresAt);
+    return Number.isNaN(date.getTime()) ? '未知' : date.toLocaleString('zh-CN', { hour12: false });
+}
+
+function maskToken(token) {
+    if (!token) return '未设置';
+    return token.length <= 16 ? token : `${token.slice(0, 12)}...${token.slice(-6)}`;
+}
+
+function showAuthMessage(element, text, error) {
+    element.hidden = !text;
+    element.textContent = text || '';
+    element.className = error ? 'auth-message error' : 'auth-message success';
+}
+
+function authActionButton(text, onClick) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'auth-row-action';
+    button.textContent = text;
+    button.onclick = onClick;
+    return button;
+}
+
+function authRow(item) {
+    const row = document.createElement('div');
+    row.className = 'auth-row';
+
+    const info = document.createElement('div');
+    info.className = 'auth-row-info';
+    const category = document.createElement('span');
+    category.className = 'auth-row-category';
+    category.textContent = item.category || '未设置类别';
+    const token = document.createElement('span');
+    token.className = 'auth-row-token';
+    token.textContent = maskToken(item.token);
+    const expiry = document.createElement('span');
+    expiry.className = 'auth-row-expiry';
+    expiry.textContent = `过期：${formatAuthExpiry(item.tokenExpiresAt)}`;
+    info.append(category, token, expiry);
+
+    const actions = document.createElement('div');
+    actions.className = 'auth-row-actions';
+    actions.append(
+        authActionButton('查看', () => showAuthForm('view', item)),
+        authActionButton('编辑', () => showAuthForm('edit', item)),
+        authActionButton('删除', () => deleteAuth(item))
+    );
+
+    row.append(info, actions);
+    return row;
+}
+
+function renderAuthList(configs) {
+    const list = $('auth-list');
+    list.replaceChildren();
+    if (!configs.length) {
+        const empty = document.createElement('p');
+        empty.className = 'auth-empty';
+        empty.textContent = '暂无 Token，请点击“新增 Token”添加';
+        list.appendChild(empty);
+        return;
+    }
+    configs.forEach(item => list.appendChild(authRow(item)));
+}
+
+async function refreshAuthList(keepMessage = false) {
+    if (!keepMessage) {
+        showAuthMessage($('auth-list-message'), '', false);
+    }
+    try {
+        const response = await fetch('/api/auth-config');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        renderAuthList(await response.json());
+    } catch (error) {
+        console.error('Token 列表加载失败', error);
+        showAuthMessage($('auth-list-message'), `加载失败：${error.message}`, true);
+    }
+}
+
+let authEditingId = null;
+
+function showAuthList() {
+    authEditingId = null;
+    $('auth-list-view').hidden = false;
+    $('auth-form').hidden = true;
+}
+
+/**
+ * 打开新增/编辑/查看界面；view 时字段只读、隐藏保存按钮。
+ */
+function showAuthForm(mode, item) {
+    $('auth-list-view').hidden = true;
+    $('auth-form').hidden = false;
+    $('auth-form').reset();
+    $('auth-message').hidden = true;
+    $('auth-token-status').hidden = true;
+
+    const readonly = mode === 'view';
+    authEditingId = item?.id ?? null;
+    $('auth-form-title').textContent = mode === 'new' ? '新增 Token'
+        : (mode === 'edit' ? '编辑 Token' : '查看 Token');
+    $('auth-category').disabled = readonly;
+    $('auth-category').value = item?.category || '一线通';
+    $('auth-token').value = item?.token || '';
+    $('auth-token').readOnly = readonly;
+    $('auth-submit').hidden = readonly;
+    $('auth-cancel').textContent = readonly ? '关闭' : '取消';
+    if (readonly) {
+        $('auth-token-status').hidden = false;
+        $('auth-token-status').textContent = `过期时间：${formatAuthExpiry(item?.tokenExpiresAt)}`;
+    }
+    if (mode !== 'view') {
+        $('auth-token').focus();
+    }
+}
+
+async function openAuthDialog() {
+    showAuthList();
+    $('auth-dialog').showModal();
+    await refreshAuthList();
+}
+
+async function submitAuth(event) {
+    event.preventDefault();
+    const message = $('auth-message');
+    message.hidden = true;
+    const payload = {
+        id: authEditingId,
+        category: $('auth-category').value,
+        token: $('auth-token').value.trim()
+    };
+    if (!payload.token) {
+        showAuthMessage(message, '保存失败：Token 不能为空', true);
+        return;
+    }
+
+    $('auth-submit').disabled = true;
+    try {
+        const response = await fetch('/api/auth-config', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.message || `HTTP ${response.status}`);
+        }
+        showAuthList();
+        await refreshAuthList(true);
+        showAuthMessage($('auth-list-message'), '保存成功', false);
+        const previousUserId = userId;
+        await resolveUserId();
+        if (userId !== previousUserId) await refreshSessions();
+    } catch (error) {
+        showAuthMessage(message, `保存失败：${error.message}`, true);
+    } finally {
+        $('auth-submit').disabled = false;
+    }
+}
+
+async function deleteAuth(item) {
+    if (!window.confirm(`确认删除类别“${item.category}”的 Token 吗？`)) {
+        return;
+    }
+    try {
+        const response = await fetch(
+            `/api/auth-config?category=${encodeURIComponent(item.category)}`, { method: 'DELETE' });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.message || `HTTP ${response.status}`);
+        }
+        await refreshAuthList(true);
+        showAuthMessage($('auth-list-message'), '删除成功', false);
+        const previousUserId = userId;
+        await resolveUserId();
+        if (userId !== previousUserId) await refreshSessions();
+    } catch (error) {
+        showAuthMessage($('auth-list-message'), `删除失败：${error.message}`, true);
+    }
+}
+
+$('auth-open').onclick = event => {
+    event.preventDefault();
+    openAuthDialog();
+};
+$('auth-close').onclick = () => $('auth-dialog').close();
+$('auth-add').onclick = () => showAuthForm('new', null);
+$('auth-cancel').onclick = showAuthList;
+$('auth-form').onsubmit = submitAuth;
+
+$('mcp-add').onclick = () => openMcpDialog(null);
+$('mcp-cancel').onclick = () => $('mcp-dialog').close();
+$('mcp-transport').onchange = syncMcpFields;
+$('mcp-form').onsubmit = submitMcp;
+
+$('api-add').onclick = () => openApiDialog(null);
+$('api-cancel').onclick = () => $('api-dialog').close();
+$('api-form').onsubmit = submitApi;
+
+// 可用工具：管理面板的搜索、筛选、排序与批量标注
+$('tool-manage').onclick = () => $('tool-dialog').showModal();
+$('tool-panel-close').onclick = () => $('tool-dialog').close();
+$('tool-search').oninput = (event) => {
+    toolQuery = event.target.value.trim().toLowerCase();
+    renderToolGroups();
+};
+$('tool-filters').onclick = (event) => {
+    const button = event.target.closest('.tool-filter');
+    if (!button) return;
+    toolFilter = button.dataset.filter;
+    $('tool-filters').querySelectorAll('.tool-filter').forEach(item => {
+        item.classList.toggle('active', item === button);
+    });
+    renderToolGroups();
+};
+$('tool-source-filter').onchange = (event) => {
+    toolSourceFilter = event.target.value;
+    renderToolGroups();
+};
+$('tool-sort').onchange = (event) => {
+    toolSort = event.target.value;
+    renderToolGroups();
+};
+$('tool-batch-clear').onclick = () => batchSetDangerous(toolCache.tools, false);
+
+// 页面加载时立即请求一次 MCP、API 与工具列表
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+        loadMcps();
+        loadApiTools();
+        loadTools();
+    });
+} else {
+    loadMcps();
+    loadApiTools();
+    loadTools();
+}
+
+for (const button of document.querySelectorAll('[data-api-prompt]')) {
+    button.onclick = () => {
+        $('prompt').value = button.dataset.apiPrompt;
+        $('prompt').focus();
+    };
+}
+
+function emptyState() {
+    const el = document.createElement('div');
+    el.className = 'message empty';
+    el.textContent = '发送一条消息，或点击左侧「试一试」开始。';
+    return el;
+}
+
+$('messages').appendChild(emptyState());
+
+function startNewChat() {
+    sessionId = crypto.randomUUID();
+    setSession();
+    $('messages').replaceChildren(emptyState());
+    $('trace').replaceChildren();
+    eventCount = 0;
+    toolCount = 0;
+    $('count').textContent = '0';
+    $('tools').textContent = '0';
+    $('history').selectedIndex = -1;
+    setStatus('就绪');
+}
+
+$('new-chat').onclick = () => {
+    if (streaming) return;
+    startNewChat();
+};
+
+$('delete-session').onclick = async () => {
+    if (streaming) return;
+    if (!confirm(`确认删除会话 ${sessionId.slice(0, 8)} 吗？删除后不可恢复。`)) return;
+    try {
+        await fetch(`/api/session/deleteSession?userId=${encodeURIComponent(userId)}&sessionId=${encodeURIComponent(sessionId)}`,
+            { method: 'DELETE' });
+    } catch (error) {
+        console.error('删除会话失败', error);
+    }
+    // 无论服务端是否存在，列表都以服务端为准刷新
+    await refreshSessions();
+    startNewChat();
+    setStatus('会话已删除');
+};
+
+$('clear-sessions').onclick = async () => {
+    if (streaming) return;
+    if (!confirm('确认清空全部会话吗？删除后不可恢复。')) return;
+    try {
+        await fetch(`/api/session/clearSessions?userId=${encodeURIComponent(userId)}`, { method: 'DELETE' });
+    } catch (error) {
+        console.error('清空会话失败', error);
+    }
+    await refreshSessions();
+    startNewChat();
+    setStatus('全部会话已清空');
+};
+
+function message(role, kind) {
+    $('messages').querySelector('.message.empty')?.remove();
+    const el = document.createElement('div');
+    el.className = `message ${kind}`;
+    const label = document.createElement('div');
+    label.className = 'role';
+    label.textContent = role;
+    const text = document.createElement('div');
+    text.className = 'text';
+    el.append(label, text);
+    $('messages').appendChild(el);
+    $('messages').scrollTop = $('messages').scrollHeight;
+    return text;
+}
+
+/* ==================== Markdown 表格渲染 ==================== */
+
+/* 气泡文本的原始内容（含未渲染的 Markdown），流式追加时据此重新渲染 */
+const MD_RAW = new WeakMap();
+
+function mdIsSeparator(line) {
+    return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line || '');
+}
+
+function mdSplitRow(line) {
+    let text = String(line).trim();
+    if (text.startsWith('|')) text = text.slice(1);
+    if (text.endsWith('|')) text = text.slice(0, -1);
+    return text.split('|').map(cell => cell.trim());
+}
+
+function mdAligns(line) {
+    return mdSplitRow(line).map(cell => {
+        const left = cell.startsWith(':');
+        const right = cell.endsWith(':');
+        if (left && right) return 'center';
+        if (right) return 'right';
+        return left ? 'left' : '';
+    });
+}
+
+/* 单元格内的简单行内语法：**加粗**、`代码`、[文字](链接) */
+function mdInline(parent, text) {
+    const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)\s]+\))/g;
+    let last = 0;
+    let match;
+    while ((match = pattern.exec(text))) {
+        if (match.index > last) parent.appendChild(document.createTextNode(text.slice(last, match.index)));
+        const token = match[0];
+        if (token.startsWith('**')) {
+            const strong = document.createElement('strong');
+            strong.textContent = token.slice(2, -2);
+            parent.appendChild(strong);
+        } else if (token.startsWith('`')) {
+            const code = document.createElement('code');
+            code.textContent = token.slice(1, -1);
+            parent.appendChild(code);
+        } else {
+            const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(token);
+            const anchor = document.createElement('a');
+            anchor.textContent = link[1];
+            anchor.href = link[2];
+            anchor.target = '_blank';
+            anchor.rel = 'noopener';
+            parent.appendChild(anchor);
+        }
+        last = match.index + token.length;
+    }
+    if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+function mdTable(header, aligns, rows) {
+    const wrap = document.createElement('div');
+    wrap.className = 'md-table';
+    const table = document.createElement('table');
+
+    const thead = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    header.forEach((cell, index) => {
+        const th = document.createElement('th');
+        if (aligns[index]) th.style.textAlign = aligns[index];
+        mdInline(th, cell);
+        headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    for (const row of rows) {
+        const tr = document.createElement('tr');
+        for (let index = 0; index < header.length; index++) {
+            const td = document.createElement('td');
+            if (aligns[index]) td.style.textAlign = aligns[index];
+            mdInline(td, row[index] ?? '');
+            tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    return wrap;
+}
+
+function mdHeading(level, text) {
+    const el = document.createElement('div');
+    el.className = `md-heading md-h${level}`;
+    mdInline(el, text);
+    return el;
+}
+
+/* 围栏代码块：保留原样文本，横向可滚动 */
+function mdCodeBlock(code, lang) {
+    const wrap = document.createElement('div');
+    wrap.className = 'md-code';
+    const pre = document.createElement('pre');
+    const codeEl = document.createElement('code');
+    if (lang) codeEl.className = `language-${lang}`;
+    codeEl.textContent = code;
+    pre.appendChild(codeEl);
+    wrap.appendChild(pre);
+    return wrap;
+}
+
+function mdList(lines, ordered) {
+    const list = document.createElement(ordered ? 'ol' : 'ul');
+    list.className = 'md-list';
+    for (const line of lines) {
+        const li = document.createElement('li');
+        mdInline(li, line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''));
+        list.appendChild(li);
+    }
+    return list;
+}
+
+function mdQuote(lines) {
+    const quote = document.createElement('blockquote');
+    quote.className = 'md-quote';
+    for (const line of lines) {
+        const p = document.createElement('div');
+        mdInline(p, line.replace(/^\s*>\s?/, ''));
+        quote.appendChild(p);
+    }
+    return quote;
+}
+
+/* 时间轴：连续两行以上“日期 + 描述”的内容按时间轴展示（如车辆生命周期节点） */
+const MD_TIMELINE_RE = /^\s*(?:[-*+]\s+)?(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)(?:\s+(\d{1,2}:\d{2}))?\s+(.+)$/;
+
+function mdTimelineDate(raw) {
+    const m = /^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})日?$/.exec(raw);
+    if (!m) return raw;
+    return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+}
+
+function mdTimeline(lines) {
+    const wrap = document.createElement('div');
+    wrap.className = 'md-timeline';
+    for (const line of lines) {
+        const m = MD_TIMELINE_RE.exec(line);
+        if (!m) continue;
+        const item = document.createElement('div');
+        item.className = 'md-timeline-item';
+        const dot = document.createElement('span');
+        dot.className = 'md-timeline-dot';
+        const body = document.createElement('div');
+        body.className = 'md-timeline-body';
+        const date = document.createElement('div');
+        date.className = 'md-timeline-date';
+        date.textContent = mdTimelineDate(m[1]) + (m[2] ? ' ' + m[2] : '');
+        const text = document.createElement('div');
+        text.className = 'md-timeline-text';
+        mdInline(text, m[3]);
+        body.append(date, text);
+        item.append(dot, body);
+        wrap.appendChild(item);
+    }
+    return wrap;
+}
+
+function mdRender(el) {
+    const raw = MD_RAW.get(el) || '';
+    const cursor = el.querySelector('.cursor');
+    el.replaceChildren();
+
+    const lines = raw.split('\n');
+    let buffer = [];
+    const flush = () => {
+        if (!buffer.length) return;
+        const text = buffer.join('\n');
+        buffer = [];
+        if (!text.trim()) return;
+        const block = document.createElement('div');
+        block.className = 'md-p';
+        mdInline(block, text);
+        el.appendChild(block);
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+
+        // 围栏代码块必须优先于表格识别，避免代码里的 | 被当成表格
+        const fence = /^\s*```(\S*)\s*$/.exec(line);
+        if (fence) {
+            flush();
+            const codeLines = [];
+            i++;
+            // 流式过程中结束围栏可能还没到，先按代码块展示
+            while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
+                codeLines.push(lines[i]);
+                i++;
+            }
+            el.appendChild(mdCodeBlock(codeLines.join('\n'), fence[1]));
+            continue;
+        }
+
+        if (line.includes('|') && mdIsSeparator(lines[i + 1])) {
+            flush();
+            const header = mdSplitRow(line);
+            const aligns = mdAligns(lines[i + 1]);
+            const rows = [];
+            i += 2;
+            while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+                rows.push(mdSplitRow(lines[i]));
+                i++;
+            }
+            i--;
+            el.appendChild(mdTable(header, aligns, rows));
+            continue;
+        }
+
+        if (!line.trim()) {
+            flush();
+            continue;
+        }
+
+        const heading = /^\s*(#{1,6})\s+(.*)$/.exec(line);
+        if (heading) {
+            flush();
+            el.appendChild(mdHeading(heading[1].length, heading[2]));
+            continue;
+        }
+
+        if (/^\s*>\s?/.test(line)) {
+            flush();
+            const quotes = [];
+            while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+                quotes.push(lines[i]);
+                i++;
+            }
+            i--;
+            el.appendChild(mdQuote(quotes));
+            continue;
+        }
+
+        if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+            flush();
+            const hr = document.createElement('hr');
+            hr.className = 'md-hr';
+            el.appendChild(hr);
+            continue;
+        }
+
+        // 连续 2 行以上“日期 + 描述”按时间轴渲染
+        if (MD_TIMELINE_RE.test(line)) {
+            const items = [line];
+            let j = i + 1;
+            while (j < lines.length && MD_TIMELINE_RE.test(lines[j])) {
+                items.push(lines[j]);
+                j++;
+            }
+            if (items.length >= 2) {
+                flush();
+                el.appendChild(mdTimeline(items));
+                i = j - 1;
+                continue;
+            }
+        }
+
+        const ordered = /^\s*\d+[.)]\s+/.test(line);
+        if (ordered || /^\s*[-*+]\s+/.test(line)) {
+            flush();
+            const items = [];
+            const pattern = ordered ? /^\s*\d+[.)]\s+/ : /^\s*[-*+]\s+/;
+            while (i < lines.length && pattern.test(lines[i])) {
+                items.push(lines[i]);
+                i++;
+            }
+            i--;
+            el.appendChild(mdList(items, ordered));
+            continue;
+        }
+
+        buffer.push(line);
+    }
+    flush();
+    if (cursor) el.appendChild(cursor);
+}
+
+function mdSet(el, text) {
+    MD_RAW.set(el, text || '');
+    mdRender(el);
+    // 历史消息或流式结束后的助手回答都渲染可点击选项；流式中（有光标）不渲染
+    if (!el.querySelector('.cursor') && el.closest('.message.assistant')) {
+        const kb = Boolean(el.closest('#kb-messages'));
+        mdRenderFollowUps(el, question => {
+            if (kb) {
+                if (!kbStreaming) kbSend(question);
+            } else if (!streaming) {
+                send(question);
+            }
+        });
+    }
+}
+
+function mdAppend(el, chunk) {
+    if (!chunk) return;
+    mdSet(el, (MD_RAW.get(el) || '') + chunk);
+}
+
+/* 从“选项 → 说明”形式的行中提取可点击的后续选项，兼容问句与维度标签 */
+function mdFollowUps(text) {
+    const result = [];
+    let fenced = false;
+    for (const raw of String(text || '').split(/\r?\n/)) {
+        if (/^\s*```/.test(raw)) {
+            fenced = !fenced;
+            continue;
+        }
+        if (fenced) continue;
+        let line = raw.trim();
+        // 表格行不作为选项
+        if (!line || line.startsWith('|')) continue;
+        line = line.replace(/^[\s>*\-+•·🔹🔸✅💡📌]+/, '');
+        const parts = line.split(/\s*(?:→|->)\s*/);
+        if (parts.length < 2) continue;
+        const label = parts[0].replace(/\*\*|`/g, '').trim();
+        if (label.length < 2 || label.length > 40) continue;
+        // 纯数字/百分比不是可选项
+        if (/^[\d.,%]+$/.test(label) || label.includes('。')) continue;
+        if (!result.includes(label)) result.push(label);
+    }
+    return result;
+}
+
+/* 在回答末尾渲染可点击的后续问题，点击后直接继续对话 */
+function mdRenderFollowUps(el, onPick) {
+    el.querySelector('.md-followups')?.remove();
+    const items = mdFollowUps(MD_RAW.get(el) || '');
+    if (!items.length) return;
+    const box = document.createElement('div');
+    box.className = 'md-followups';
+    for (const item of items) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'md-followup';
+        button.textContent = item;
+        button.onclick = () => onPick(item);
+        box.appendChild(button);
+    }
+    el.appendChild(box);
+}
+
+/* 容器是否停在底部：流式输出只在这里为真时才自动跟随，避免打断用户向上翻阅 */
+function atBottom(box, threshold = 80) {
+    return box.scrollHeight - box.scrollTop - box.clientHeight < threshold;
+}
+
+const SOURCE_CLASS = {
+    TextBlockDeltaEvent: 'delta',
+    AgentResultEvent: 'final',
+    ToolCallEndEvent: 'tool-call',
+    ToolResultEndEvent: 'tool-result',
+    INTERRUPT: 'interrupt',
+    InterruptRequested: 'interrupt'
+};
+
+function trace(type, detail, raw, source) {
+    eventCount++;
+    $('count').textContent = String(eventCount);
+    const item = document.createElement('li');
+    const button = document.createElement('button');
+    button.type = 'button';
+    const seq = document.createElement('span');
+    seq.className = 'seq';
+    seq.textContent = `#${eventCount}`;
+    const event = document.createElement('span');
+    event.className = 'event';
+    event.textContent = `${type} ${detail}`;
+    button.append(seq, event);
+    if (source) {
+        const origin = document.createElement('span');
+        origin.className = `source ${SOURCE_CLASS[source] ?? 'other'}`;
+        origin.textContent = source;
+        button.append(origin);
+    }
+    button.onclick = () => {
+        $('payload').textContent = JSON.stringify(raw, null, 2);
+        $('detail').showModal();
+    };
+    item.appendChild(button);
+    $('trace').prepend(item);
+    $('trace').scrollTop = 0;
+}
+
+$('close-detail').onclick = () => $('detail').close();
+
+const TOOL_STATE_TEXT = { SUCCESS: '成功', ERROR: '失败', INTERRUPTED: '中断', DENIED: '拒绝', RUNNING: '执行中' };
+
+// TOOL_RESULT 是终态事件：RUNNING 或缺失都说明框架没给终态，按成功处理
+function toolStateText(event) {
+    const name = !event.toolState || event.toolState === 'RUNNING' ? 'SUCCESS' : event.toolState;
+    return TOOL_STATE_TEXT[name] ?? name;
+}
+
+function toolCard(event, anchor) {
+    const stick = atBottom($('messages'));
+    const card = document.createElement('div');
+    card.className = 'message tool';
+    card.dataset.toolId = event.toolId ?? '';
+    const head = document.createElement('div');
+    head.className = 'tool-head';
+    const name = document.createElement('div');
+    name.className = 'tool-name';
+    name.textContent = `工具 ${event.toolName ?? '未知工具'}`;
+    if (dangerousTools.has(event.toolName)) {
+        card.classList.add('dangerous');
+        const badge = document.createElement('span');
+        badge.className = 'danger-badge';
+        badge.textContent = '危险';
+        name.appendChild(badge);
+    }
+    const state = document.createElement('span');
+    state.className = 'tool-state';
+    state.textContent = '执行中';
+    head.append(name, state);
+    const id = document.createElement('div');
+    id.className = 'tool-id';
+    id.textContent = `id ${event.toolId ?? '-'}`;
+    const params = document.createElement('pre');
+    params.className = 'tool-params';
+    params.textContent = `参数\n${JSON.stringify(event.toolInput ?? {}, null, 2)}`;
+    const result = document.createElement('pre');
+    result.className = 'tool-result';
+    result.textContent = '结果\n等待返回…';
+    card.append(head, id, params, result);
+    // 插到助手气泡之前，保证工具信息显示在助手回复的上面
+    if (anchor && anchor.parentElement === $('messages')) {
+        $('messages').insertBefore(card, anchor);
+    } else {
+        $('messages').appendChild(card);
+    }
+    if (stick) $('messages').scrollTop = $('messages').scrollHeight;
+    return card;
+}
+
+function fillToolResult(card, event) {
+    card.querySelector('.tool-result').textContent = `结果\n${event.toolResult ?? ''}`;
+    const failed = event.toolState === 'ERROR' || event.toolState === 'DENIED';
+    card.classList.toggle('failed', failed);
+    const state = card.querySelector('.tool-state');
+    if (!state) return;
+    state.textContent = toolStateText(event);
+    state.classList.toggle('error', failed);
+}
+
+function attachToolResult(event, anchor) {
+    const selector = event.toolId
+        ? `.message.tool[data-tool-id="${CSS.escape(event.toolId)}"]`
+        : null;
+    const card = selector ? $('messages').querySelector(selector) : null;
+    if (card) {
+        fillToolResult(card, event);
+        return;
+    }
+    // 没找到对应的调用卡片时补一张，保证结果不丢
+    const fallback = toolCard({ toolName: event.toolName, toolId: event.toolId, toolInput: {} }, anchor);
+    fillToolResult(fallback, event);
+}
+
+function confirmCard(pending) {
+    // 同一时间只保留一张确认卡片
+    $('messages').querySelectorAll('.message.confirm').forEach(card => card.remove());
+    const card = document.createElement('div');
+    card.className = 'message confirm';
+    const title = document.createElement('div');
+    title.className = 'confirm-title';
+    title.textContent = '⚠ 危险工具需要确认';
+    const hint = document.createElement('div');
+    hint.className = 'confirm-hint';
+    hint.textContent = '以下工具被标记为危险，是否继续执行？';
+    const list = document.createElement('ul');
+    list.className = 'confirm-tools';
+    for (const call of pending) {
+        const item = document.createElement('li');
+        const name = document.createElement('b');
+        name.textContent = call.toolName ?? '未知工具';
+        const args = document.createElement('code');
+        args.textContent = JSON.stringify(call.toolInput ?? {}, null, 2);
+        item.append(name, args);
+        list.appendChild(item);
+        // 把对应工具卡片标记为待确认
+        const toolCardEl = $('messages').querySelector(
+            `.message.tool[data-tool-id="${CSS.escape(call.toolId ?? '')}"]`);
+        if (toolCardEl) {
+            toolCardEl.classList.add('dangerous');
+            const stateEl = toolCardEl.querySelector('.tool-state');
+            if (stateEl) stateEl.textContent = '待确认';
+        }
+    }
+    const actions = document.createElement('div');
+    actions.className = 'confirm-actions';
+    const approve = document.createElement('button');
+    approve.type = 'button';
+    approve.className = 'btn-approve';
+    approve.textContent = '同意执行';
+    const reject = document.createElement('button');
+    reject.type = 'button';
+    reject.className = 'btn-reject';
+    reject.textContent = '拒绝并终止';
+    approve.onclick = () => resolveConfirm(card, true, pending);
+    reject.onclick = () => resolveConfirm(card, false, pending);
+    actions.append(approve, reject);
+    card.append(title, hint, list, actions);
+    $('messages').appendChild(card);
+    $('messages').scrollTop = $('messages').scrollHeight;
+}
+
+async function resolveConfirm(card, approved, pending) {
+    if (streaming) return;
+    card.querySelectorAll('button').forEach(button => button.disabled = true);
+    card.classList.add(approved ? 'approved' : 'rejected');
+    if (!approved) {
+        // 拒绝后将被拦截的工具卡片标记为已拒绝
+        for (const call of pending) {
+            const toolCardEl = $('messages').querySelector(
+                `.message.tool[data-tool-id="${CSS.escape(call.toolId ?? '')}"]`);
+            if (toolCardEl) {
+                fillToolResult(toolCardEl, { toolState: 'DENIED', toolResult: '用户拒绝执行该危险工具' });
+            }
+        }
+    }
+    card.querySelectorAll('.confirm-actions button').forEach(button => {
+        if (approved ? button.classList.contains('btn-reject') : button.classList.contains('btn-approve')) {
+            button.hidden = true;
+        }
+    });
+
+    const target = message('助手', 'assistant');
+    target.innerHTML = '<span class="cursor"></span>';
+    const state = { done: false };
+
+    streaming = true;
+    interruptRequested = false;
+    $('send').hidden = true;
+    $('send').disabled = true;
+    $('stop').hidden = false;
+    $('stop').disabled = false;
+    setStatus(approved ? '继续执行…' : '正在终止…');
+
+    try {
+        const response = await fetch('/api/chat/confirm', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                userId,
+                sessionId,
+                approved,
+                toolCallIds: pending.map(call => call.toolId)
+            })
+        });
+        await consumeStream(response, target, state);
+        if (!approved) {
+            mdAppend(target, `${target.textContent ? '\n' : ''}[本次对话已终止]`);
+        }
+        await refreshSessions();
+        if (state.awaitingConfirm) {
+            setStatus('等待危险工具确认…');
+        } else if (!state.failed) {
+            setStatus(approved ? '完成' : '已拒绝，对话终止');
+        }
+    } catch (error) {
+        target.querySelector('.cursor')?.remove();
+        if (!target.textContent.trim()) mdSet(target, '请求失败');
+        setStatus(`失败：${error.message}`, true);
+    } finally {
+        streaming = false;
+        $('send').hidden = false;
+        $('send').disabled = false;
+        $('stop').hidden = true;
+        $('stop').disabled = false;
+    }
+}
+
+function handleEvent(event, target, state) {
+    const stick = atBottom($('messages'));
+    if (event.type === 'TEXT') {
+        if (event.incremental) {
+            mdAppend(target, event.content ?? '');
+        } else {
+            // 中断时保留已流式输出的内容，不用最终文本覆盖
+            const content = event.content ?? '';
+            if (!interruptRequested) {
+                if (content.trim()) mdSet(target, content);
+            } else if (!target.textContent.trim() && content.trim()) {
+                mdSet(target, content);
+            }
+            state.done = true;
+        }
+        trace('TEXT', `${event.incremental ? 'delta' : 'final'} ${JSON.stringify(event.content ?? '')}`, event, event.source);
+    } else if (event.type === 'TOOL_USE') {
+        toolCount++;
+        $('tools').textContent = String(toolCount);
+        toolCard(event, target.closest('.message'));
+        trace('TOOL_USE', `工具 ${event.toolName ?? ''} (${event.toolId ?? '-'})`, event, event.source);
+    } else if (event.type === 'TOOL_RESULT') {
+        attachToolResult(event, target.closest('.message'));
+        trace('TOOL_RESULT', `工具 ${event.toolName ?? ''} ${toolStateText(event)}`, event, event.source);
+    } else if (event.type === 'TOOL_CONFIRM') {
+        // 危险工具被拦截，弹出确认卡片
+        state.awaitingConfirm = true;
+        const pending = event.pendingToolCalls ?? [];
+        confirmCard(pending);
+        trace('TOOL_CONFIRM', `待确认 ${pending.map(call => call.toolName).join(', ')}`, event, event.source);
+    } else if (event.type === 'ERROR') {
+        // 出错时保留已输出的文本，在末尾追加错误提示
+        mdAppend(target, `${target.textContent ? '\n' : ''}[出错] ${event.error ?? '未知错误'}`);
+        state.done = true;
+        state.failed = true;
+        setStatus('出错', true);
+        trace('ERROR', event.error ?? '未知错误', event, event.source);
+    } else if (event.type === 'COMPLETE') {
+        trace('COMPLETE', '流结束', event, event.source);
+    } else {
+        trace(event.type ?? 'UNKNOWN', JSON.stringify(event).slice(0, 120), event, event.source);
+    }
+    if (stick) $('messages').scrollTop = $('messages').scrollHeight;
+}
+
+async function consumeStream(response, target, state) {
+    if (!response.ok || !response.body) {
+        throw new Error(`HTTP ${response.status}`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() ?? '';
+        for (const frame of frames) {
+            const data = frame
+                .split(/\r?\n/)
+                .filter(line => line.startsWith('data:'))
+                .map(line => line.slice(5).trimStart())
+                .join('\n');
+            if (!data) continue;
+            let event;
+            try {
+                event = JSON.parse(data);
+            } catch {
+                continue;
+            }
+            handleEvent(event, target, state);
+        }
+    }
+    target.querySelector('.cursor')?.remove();
+}
+
+async function send(text) {
+    message('你', 'user').textContent = text;
+    const target = message('助手', 'assistant');
+    target.innerHTML = '<span class="cursor"></span>';
+    const state = { done: false };
+
+    streaming = true;
+    interruptRequested = false;
+    // 发送与停止互斥显示：生成中只显示停止
+    $('send').hidden = true;
+    $('send').disabled = true;
+    $('stop').hidden = false;
+    $('stop').disabled = false;
+    setStatus('生成中…');
+
+    try {
+        const response = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message: text, userId,sessionId, modelType: $('model-select').value })
+        });
+        await consumeStream(response, target, state);
+        // 等待确认时移除空的助手气泡，保留确认卡片
+        if (state.awaitingConfirm && !target.textContent.trim()) {
+            target.closest('.message')?.remove();
+        }
+        if (interruptRequested) {
+            target.closest('.message')?.classList.add('interrupted');
+            mdAppend(target, `${target.textContent ? '\n' : ''}[已中断]`);
+            trace('INTERRUPT', '用户中断运行', {userId, sessionId }, "InterruptRequested");
+        }
+        // 回答中的“问题？→ 说明”渲染为可点击选项，点击后继续当前对话
+        if (!state.awaitingConfirm && !state.failed) {
+            mdRenderFollowUps(target, question => {
+                if (!streaming) send(question);
+            });
+        }
+        // 本轮已写入服务端会话，刷新左侧列表
+        await refreshSessions();
+        if (interruptRequested) {
+            setStatus('已中断');
+        } else if (state.awaitingConfirm) {
+            setStatus('等待危险工具确认…');
+        } else if (!state.failed) {
+            setStatus(state.done ? '完成' : '就绪');
+        }
+    } catch (error) {
+        target.querySelector('.cursor')?.remove();
+        if (!target.textContent.trim()) mdSet(target, '请求失败');
+        setStatus(`失败：${error.message}`, true);
+    } finally {
+        streaming = false;
+        $('send').hidden = false;
+        $('send').disabled = false;
+        $('stop').hidden = true;
+        $('stop').disabled = false;
+    }
+}
+
+$('stop').onclick = async () => {
+    if (!streaming) return;
+    interruptRequested = true;
+    $('stop').disabled = true;
+    setStatus('正在中断…');
+    try {
+        const response = await fetch(
+            `/api/chat/interrupt?userId=${encodeURIComponent(userId)}&sessionId=${encodeURIComponent(sessionId)}`,
+            { method: 'POST' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch (error) {
+        console.error('中断失败', error);
+        setStatus(`中断失败：${error.message}`, true);
+    }
+};
+
+$('compose').onsubmit = event => {
+    event.preventDefault();
+    if (streaming) return;
+    const text = $('prompt').value.trim();
+    if (!text) return;
+    $('prompt').value = '';
+    send(text);
+};
+
+$('prompt').onkeydown = event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        $('compose').requestSubmit();
+    }
+};
+
+/* ==================== 模式切换 ==================== */
+
+const MODE_KEY = 'chat-api.mode';
+
+function switchMode(mode) {
+    const target = mode === 'kb' ? 'kb' : 'chat';
+    for (const tab of document.querySelectorAll('.mode-tab')) {
+        const active = tab.dataset.mode === target;
+        tab.classList.toggle('active', active);
+        tab.setAttribute('aria-selected', String(active));
+    }
+    $('panel-chat').hidden = target !== 'chat';
+    $('panel-kb').hidden = target !== 'kb';
+    localStorage.setItem(MODE_KEY, target);
+}
+
+for (const tab of document.querySelectorAll('.mode-tab')) {
+    tab.onclick = () => switchMode(tab.dataset.mode);
+}
+
+switchMode(localStorage.getItem(MODE_KEY) || 'chat');
+
+/* ==================== 知识库模式（远程 Agent 纯透传） ==================== */
+
+const KB_CONVERSATION_KEY = 'chat-api.kb.conversation';
+const KB_SPACE_KEY = 'chat-api.kb.space';
+
+let kbConversationId = sessionStorage.getItem(KB_CONVERSATION_KEY);
+if (!kbConversationId) {
+    kbConversationId = `kb-${crypto.randomUUID()}`;
+    sessionStorage.setItem(KB_CONVERSATION_KEY, kbConversationId);
+}
+let kbStreaming = false;
+let kbAbort;
+let kbImageBase = '';
+
+function setKbSession() {
+    $('kb-session').textContent = kbConversationId.slice(0, 18);
+    $('kb-desc').textContent = `conversationId ${kbConversationId} · 远程知识库 Agent 直连`;
+}
+
+function setKbStatus(text, error = false) {
+    $('kb-status').textContent = text;
+    $('kb-status').classList.toggle('error', error);
+}
+
+function setKbStreaming(value) {
+    kbStreaming = value;
+    $('kb-send').hidden = value;
+    $('kb-send').disabled = value;
+    $('kb-stop').hidden = !value;
+    $('kb-stop').disabled = !value;
+}
+
+function kbEmptyState() {
+    const el = document.createElement('div');
+    el.className = 'message empty';
+    el.textContent = '发送一条问题，远程知识库 Agent 的答案会实时流式显示在这里。';
+    return el;
+}
+
+function kbMessage(role, kind) {
+    $('kb-messages').querySelector('.message.empty')?.remove();
+    const el = document.createElement('div');
+    el.className = `message ${kind}`;
+    const label = document.createElement('div');
+    label.className = 'role';
+    label.textContent = role;
+    const text = document.createElement('div');
+    text.className = 'text';
+    el.append(label, text);
+    $('kb-messages').appendChild(el);
+    $('kb-messages').scrollTop = $('kb-messages').scrollHeight;
+    return text;
+}
+
+function kbAppend(target, chunk) {
+    if (!chunk) return;
+    // 收到实际内容后才结束加载态，避免远程返回前加载图标提前消失
+    target.querySelector('.cursor')?.remove();
+    const box = $('kb-messages');
+    const stick = atBottom(box);
+    mdAppend(target, chunk);
+    if (stick) box.scrollTop = box.scrollHeight;
+}
+
+/* 远程调用失败：把失败信息写入助手气泡，并切换为红色主题。 */
+function kbFail(target, state, message) {
+    if (state.failed) return;
+    state.failed = true;
+    target.querySelector('.cursor')?.remove();
+    const text = String(message ?? '').trim() || '远程知识库调用失败';
+    const note = document.createElement('div');
+    note.className = 'kb-error-note';
+    note.textContent = `[出错] ${text}`;
+    target.appendChild(note);
+    state.message.classList.add('error');
+    const box = $('kb-messages');
+    box.scrollTop = box.scrollHeight;
+}
+
+function kbParseJson(raw) {
+    try {
+        return JSON.parse(raw);
+    } catch {
+        return undefined;
+    }
+}
+
+function kbText(payload, raw) {
+    if (payload == null) return raw;
+    if (typeof payload === 'string') return payload;
+    for (const key of ['delta', 'text', 'content', 'answer']) {
+        if (typeof payload[key] === 'string') return payload[key];
+    }
+    return '';
+}
+
+function kbPickSources(payload, raw) {
+    if (Array.isArray(payload)) return payload;
+    if (Array.isArray(payload?.sources)) return payload.sources;
+    const parsed = kbParseJson(raw);
+    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed?.sources)) return parsed.sources;
+    return undefined;
+}
+
+function kbResolveUrl(value) {
+    const url = String(value ?? '').trim();
+    if (!url) return '';
+    if (/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(url) || /^(?:data|blob):/i.test(url)) return url;
+    if (!kbImageBase) return url;
+    return `${kbImageBase}${url.startsWith('/') ? '' : '/'}${url}`;
+}
+
+/* 来源文档链接：不同上游字段命名不同，按常见候选依次尝试。 */
+function kbSourceLink(source) {
+    for (const key of ['docUrl', 'documentUrl', 'fileUrl', 'downloadUrl', 'url', 'link', 'href']) {
+        const value = source?.[key];
+        if (typeof value === 'string' && value.trim()) return kbResolveUrl(value);
+    }
+    return '';
+}
+
+/* 来源图片：兼容单图字段与图片数组两种形态。 */
+function kbSourceImages(source) {
+    const images = [];
+    if (typeof source?.imgUrl === 'string') images.push(source.imgUrl);
+    if (typeof source?.imageUrl === 'string') images.push(source.imageUrl);
+    if (Array.isArray(source?.images)) {
+        for (const image of source.images) {
+            if (typeof image === 'string') images.push(image);
+            else if (image?.url || image?.imgUrl) images.push(image.url || image.imgUrl);
+        }
+    }
+    return [...new Set(images.map(kbResolveUrl).filter(Boolean))];
+}
+
+/* 取文档名：兼容 source/fileName 等字段，source 可能带路径。 */
+function kbDocName(source) {
+    for (const key of ['fileName', 'file', 'name', 'title', 'docName', 'documentName', 'source']) {
+        const value = source?.[key];
+        if (typeof value === 'string' && value.trim()) {
+            const clean = value.trim().split(/[\\/]/).pop();
+            return clean || value.trim();
+        }
+    }
+    return '未命名来源';
+}
+
+/* 同一文档的多个片段按 docId（其次链接、文件名）归并为一篇文档。 */
+function kbGroupSources(sources) {
+    const groups = new Map();
+    for (const source of sources) {
+        if (!source || typeof source !== 'object') continue;
+        const link = kbSourceLink(source);
+        const name = kbDocName(source);
+        // 同一文档的文字片段与图片片段 docId 不同，优先按文档名归并
+        const key = name !== '未命名来源'
+            ? `name:${name}`
+            : (source.docId ? `id:${source.docId}` : (link ? `url:${link}` : 'unknown'));
+        let doc = groups.get(key);
+        if (!doc) {
+            doc = { name, link, pages: new Set(), score: 0, images: [] };
+            groups.set(key, doc);
+        }
+        if (!doc.link && link) doc.link = link;
+        if (doc.name === '未命名来源' && name !== '未命名来源') doc.name = name;
+        const page = source.pageNum ?? source.page;
+        if (page != null && String(page).trim()) doc.pages.add(String(page).trim());
+        const score = Number(source.score);
+        if (Number.isFinite(score)) doc.score = Math.max(doc.score, score);
+        for (const image of kbSourceImages(source)) {
+            if (!doc.images.includes(image)) doc.images.push(image);
+        }
+    }
+    return [...groups.values()];
+}
+
+/**
+ * 图片加载后把链接盒固定为图片实际显示尺寸，
+ * 避免竖图被 max-height 压缩后链接点击区域仍比图片宽。
+ */
+function fitImageLink(anchor, img) {
+    const fit = () => {
+        if (!img.naturalWidth || !img.clientWidth) return;
+        anchor.style.width = `${img.clientWidth}px`;
+        anchor.style.height = `${img.clientHeight}px`;
+    };
+    img.addEventListener('load', fit);
+    if (img.complete) fit();
+}
+
+function kbSourceItem(doc) {
+    const item = document.createElement('div');
+    item.className = 'kb-reply-source';
+
+    const title = document.createElement(doc.link ? 'a' : 'div');
+    title.className = 'kb-source-title';
+    title.textContent = doc.name;
+    if (doc.link) {
+        title.href = doc.link;
+        title.target = '_blank';
+        title.rel = 'noopener';
+        title.title = '在新窗口打开文档';
+    }
+    item.appendChild(title);
+
+    const meta = document.createElement('div');
+    meta.className = 'kb-source-meta';
+    const parts = [];
+    if (doc.pages?.size) {
+        const pages = [...doc.pages].sort((a, b) => {
+            const na = Number(a);
+            const nb = Number(b);
+            if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+            return String(a).localeCompare(String(b));
+        });
+        parts.push(`第 ${pages.join('、')} 页`);
+    }
+    if (doc.score) parts.push(`相似度 ${doc.score.toFixed(3)}`);
+    if (parts.length) {
+        meta.textContent = parts.join(' · ');
+        item.appendChild(meta);
+    }
+
+    if (doc.images?.length) {
+        const gallery = document.createElement('div');
+        gallery.className = 'kb-source-images';
+        for (const url of doc.images) {
+            const anchor = document.createElement('a');
+            anchor.href = url;
+            anchor.target = '_blank';
+            anchor.rel = 'noopener';
+            anchor.title = '在新窗口查看原图';
+            const img = document.createElement('img');
+            img.className = 'kb-source-image';
+            img.src = url;
+            img.alt = doc.name;
+            img.loading = 'lazy';
+            // 图片加载失败时直接隐藏，避免出现裂图
+            img.onerror = () => {
+                anchor.remove();
+                if (!gallery.childElementCount) gallery.remove();
+            };
+            anchor.appendChild(img);
+            gallery.appendChild(anchor);
+            fitImageLink(anchor, img);
+        }
+        item.appendChild(gallery);
+    }
+    return item;
+}
+
+/* 新版返回：docUrls/imageUrls 已是可直接访问的绝对地址，不再拼 kb.base-url。 */
+function kbPickDocs(payload) {
+    const list = payload?.docUrls;
+    if (!Array.isArray(list)) return null;
+    const docs = [];
+    const seen = new Set();
+    for (const item of list) {
+        const link = typeof item?.docUrl === 'string' ? item.docUrl.trim() : '';
+        if (!link || seen.has(link)) continue;
+        seen.add(link);
+        const name = typeof item?.docName === 'string' && item.docName.trim()
+            ? item.docName.trim()
+            : (link.split('/').pop() || link);
+        docs.push({ name, link });
+    }
+    return docs;
+}
+
+function kbPickImages(payload) {
+    const list = payload?.imageUrls;
+    if (!Array.isArray(list)) return null;
+    const images = [];
+    const seen = new Set();
+    for (const item of list) {
+        const url = typeof item?.imageUrl === 'string' ? item.imageUrl.trim() : '';
+        if (!url || seen.has(url)) continue;
+        seen.add(url);
+        const name = typeof item?.imageName === 'string' ? item.imageName.trim() : '';
+        images.push({ url, name });
+    }
+    return images;
+}
+
+/* 把来源文档链接与图片渲染到该轮回答气泡下方；无来源时不显示任何内容。 */
+function kbRenderSources(sources, docUrls, imageUrls, messageEl) {
+    if (!messageEl) return;
+    const list = $('kb-messages');
+    const stick = atBottom(list);
+
+    let box = messageEl.querySelector('.kb-reply-sources');
+    const docs = docUrls && docUrls.length ? docUrls : kbGroupSources(sources || []);
+    const images = imageUrls || [];
+    if (!docs.length && !images.length) {
+        box?.remove();
+        return;
+    }
+    if (!box) {
+        box = document.createElement('div');
+        box.className = 'kb-reply-sources';
+        messageEl.appendChild(box);
+    }
+    box.replaceChildren();
+
+    if (docs.length) {
+        const label = document.createElement('div');
+        label.className = 'kb-reply-label';
+        label.textContent = `引用来源（${docs.length} 篇文档）`;
+        box.appendChild(label);
+        for (const doc of docs) box.appendChild(kbSourceItem(doc));
+    }
+
+    if (images.length) {
+        const label = document.createElement('div');
+        label.className = 'kb-reply-label';
+        label.textContent = `相关图片（${images.length}）`;
+        box.appendChild(label);
+        const gallery = document.createElement('div');
+        gallery.className = 'kb-source-images';
+        for (const image of images) {
+            const anchor = document.createElement('a');
+            anchor.href = image.url;
+            anchor.target = '_blank';
+            anchor.rel = 'noopener';
+            anchor.title = image.name || '在新窗口查看原图';
+            const img = document.createElement('img');
+            img.className = 'kb-source-image';
+            img.src = image.url;
+            img.alt = image.name || '来源图片';
+            img.loading = 'lazy';
+            // 图片加载失败时直接隐藏，避免出现裂图
+            img.onerror = () => {
+                anchor.remove();
+                if (!gallery.childElementCount) gallery.remove();
+            };
+            anchor.appendChild(img);
+            gallery.appendChild(anchor);
+            fitImageLink(anchor, img);
+        }
+        box.appendChild(gallery);
+    }
+
+    if (stick) list.scrollTop = list.scrollHeight;
+}
+
+function kbHandleFrame(frame, target, state) {
+    let eventName = 'message';
+    const dataLines = [];
+    for (const line of frame.split(/\r?\n/)) {
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
+    if (!dataLines.length) return;
+
+    const raw = dataLines.join('\n');
+    const payload = kbParseJson(raw);
+    if (eventName === 'message' && typeof payload?.type === 'string') eventName = payload.type;
+
+    // 控制台打印远程 Agent 的每个流式事件，便于联调排查
+    console.debug(`[KB] ← ${eventName}`, payload ?? raw);
+
+    // 新版来源格式：docUrls/imageUrls（绝对地址，原样使用）
+    const docs = kbPickDocs(payload);
+    if (docs) state.docUrls = docs;
+    const images = kbPickImages(payload);
+    if (images) state.imageUrls = images;
+
+    if (eventName === 'meta') {
+        // 先缓存来源，等本轮流式输出结束后再展示
+        state.sources = kbPickSources(payload, raw) ?? state.sources;
+        return;
+    }
+    if (eventName === 'delta') {
+        kbAppend(target, kbText(payload, raw));
+        state.receivedDelta = true;
+        return;
+    }
+    if (eventName === 'done') {
+        state.done = true;
+        // 上游若没有增量、只在 done 里给完整答案，则兜底展示
+        if (!state.receivedDelta) kbAppend(target, kbText(payload, raw));
+        // 有些上游把来源放在 done 事件里
+        state.sources = kbPickSources(payload, raw) ?? state.sources;
+        kbRenderSources(state.sources, state.docUrls, state.imageUrls, state.message);
+        state.sourcesRendered = true;
+        return;
+    }
+    if (eventName === 'error') {
+        kbFail(target, state, kbText(payload, raw) || raw);
+        return;
+    }
+    // 上游未给事件名时的兼容处理
+    if (eventName === 'message') {
+        if (Array.isArray(payload?.sources)) {
+            state.sources = payload.sources;
+            return;
+        }
+        const text = kbText(payload, raw);
+        if (text) {
+            kbAppend(target, text);
+            state.receivedDelta = true;
+        }
+    }
+}
+
+async function kbConsume(response, target, state) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split(/\r?\n\r?\n/);
+        buffer = frames.pop() ?? '';
+        for (const frame of frames) kbHandleFrame(frame, target, state);
+    }
+    if (buffer.trim()) kbHandleFrame(buffer, target, state);
+}
+
+async function kbSend(text) {
+    kbMessage('你', 'user').textContent = text;
+    const target = kbMessage('助手', 'assistant');
+    target.innerHTML = '<span class="cursor"></span>';
+    const state = {
+        done: false,
+        receivedDelta: false,
+        failed: false,
+        sources: undefined,
+        docUrls: undefined,
+        imageUrls: undefined,
+        sourcesRendered: false,
+        message: target.closest('.message')
+    };
+
+    $('notice-kb').textContent = '';
+    setKbStreaming(true);
+    setKbStatus('连接中…');
+    kbAbort = new AbortController();
+
+    const spaceText = $('kb-space').value.trim();
+    const payload = { prompt: text, conversationId: kbConversationId };
+    if (spaceText && Number.isFinite(Number(spaceText))) payload.spaceId = Number(spaceText);
+
+    try {
+        const response = await fetch('/api/kb/chat/stream', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: kbAbort.signal
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        setKbStatus('生成中…');
+        await kbConsume(response, target, state);
+        if (state.failed) {
+            setKbStatus('远程返回错误', true);
+        } else {
+            // 上游没有 done 事件时，流结束后补渲染一次来源
+            if (!state.sourcesRendered) {
+                kbRenderSources(state.sources, state.docUrls, state.imageUrls, state.message);
+            }
+            // 回答中的“问题？→ 说明”渲染为可点击选项，点击后继续当前对话
+            mdRenderFollowUps(target, question => {
+                if (!kbStreaming) kbSend(question);
+            });
+            setKbStatus(state.done ? '完成' : '已结束');
+        }
+    } catch (error) {
+        target.querySelector('.cursor')?.remove();
+        if (error.name === 'AbortError') {
+            mdAppend(target, `${target.textContent ? '\n' : ''}[已停止]`);
+            setKbStatus('已停止');
+        } else {
+            kbFail(target, state, `知识库请求失败：${error.message}`);
+            setKbStatus('失败', true);
+        }
+    } finally {
+        // 流结束（正常、失败或停止）后才移除加载图标
+        target.querySelector('.cursor')?.remove();
+        kbAbort = undefined;
+        setKbStreaming(false);
+    }
+}
+
+$('kb-new').onclick = () => {
+    if (kbStreaming) return;
+    kbConversationId = `kb-${crypto.randomUUID()}`;
+    sessionStorage.setItem(KB_CONVERSATION_KEY, kbConversationId);
+    setKbSession();
+    $('kb-messages').replaceChildren(kbEmptyState());
+    $('notice-kb').textContent = '';
+    setKbStatus('就绪');
+};
+
+$('kb-stop').onclick = () => {
+    if (!kbAbort) return;
+    $('kb-stop').disabled = true;
+    setKbStatus('正在停止…');
+    kbAbort.abort();
+};
+
+$('kb-space').value = localStorage.getItem(KB_SPACE_KEY) || '';
+$('kb-space').onchange = () => {
+    const value = $('kb-space').value.trim();
+    if (value) localStorage.setItem(KB_SPACE_KEY, value);
+    else localStorage.removeItem(KB_SPACE_KEY);
+};
+
+$('kb-compose').onsubmit = event => {
+    event.preventDefault();
+    if (kbStreaming) return;
+    const text = $('kb-prompt').value.trim();
+    if (!text) return;
+    $('kb-prompt').value = '';
+    kbSend(text);
+};
+
+$('kb-prompt').onkeydown = event => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        $('kb-compose').requestSubmit();
+    }
+};
+
+for (const button of document.querySelectorAll('[data-kb-prompt]')) {
+    button.onclick = () => {
+        if (kbStreaming) return;
+        $('kb-prompt').value = button.dataset.kbPrompt;
+        $('kb-compose').requestSubmit();
+    };
+}
+
+$('kb-messages').appendChild(kbEmptyState());
+setKbSession();
+setKbStatus('就绪');
+
+fetch('/api/kb/config')
+    .then(response => response.ok ? response.json() : null)
+    .then(config => {
+        if (config?.imageBaseUrl) kbImageBase = config.imageBaseUrl.replace(/\/$/, '');
+    })
+    .catch(() => { /* 来源图片仅用于展示，失败不影响问答 */ });

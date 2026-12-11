@@ -1,0 +1,54 @@
+HELP.md
+target/
+.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### STS ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+### IntelliJ IDEA ###
+.idea
+*.iws
+*.iml
+*.ipr
+.mvn
+.screenshots
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+### VS Code ###
+.vscode/
+
+### Local secrets ###
+.env
+.env.local
+
+### JVM 崩溃日志 ###
+hs_err_pid*.log
+replay_pid*.log
+
+### 编译产物 ###
+*.class
+
+### 运行时工作区：只提交 knowledge、skills、dangerous-tools.json ###
+workspace/*
+!workspace/AGENTS.md
+!workspace/MEMORY.md
+!workspace/knowledge/
+!workspace/skills/
+!workspace/dangerous-tools.json

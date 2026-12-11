@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>AgentScope · ChatEvent 流式对话</title>
+    <link rel="stylesheet" href="/chat.css?v=51">
+    <style>
+        .cursor { display: inline-block; width: 6px; height: 13px; background: #246a5b; vertical-align: text-bottom; animation: blink 1s steps(2) infinite; }
+        @keyframes blink { 50% { opacity: 0; } }
+        .connection a { color: #568e83; font-size: 12px; text-decoration: none; margin-left: 12px; }
+        .connection a:hover { text-decoration: underline; }
+        #trace li { border-bottom: 1px solid #e7ebf0; }
+        #trace li button { width: 100%; display: flex; gap: 12px; font-size: 11px; text-align: left; }
+    </style>
+</head>
+<body>
+<header>
+    <div class="brand"><span class="mark">A</span>
+        <div><b>AgentScope</b><span>ChatEvent 流式</span></div>
+    </div>
+    <nav class="mode-tabs" role="tablist" aria-label="对话模式">
+        <button class="mode-tab active" type="button" role="tab" aria-selected="true" data-mode="chat">Chat 模式</button>
+        <button class="mode-tab" type="button" role="tab" aria-selected="false" data-mode="kb">知识库模式</button>
+    </nav>
+    <div class="connection"><a href="#" id="auth-open">管理token</a>
+        <a href="/index.html">← 返回会话页</a>
+    </div>
+</header>
+<main id="panel-chat">
+    <aside>
+        <button id="new-chat" class="primary">＋ 新建对话</button>
+        <label for="history">历史会话</label>
+        <select id="history" size="8" aria-label="历史会话"></select>
+        <div class="session-actions">
+            <button id="delete-session" type="button">删除当前会话</button>
+            <button id="clear-sessions" type="button">清空全部会话</button>
+        </div>
+        <label for="model-select">模型</label>
+        <select id="model-select">
+            <option value="DASHSCOPE">DASHSCOPE</option>
+            <option value="OPENAI">OPENAI</option>
+            <option value="LOCAL">LOCAL</option>
+        </select>
+
+        <section class="guide">
+            <h2>MCP 服务<span class="guide-note">（来自 MySQL）</span></h2>
+            <button id="mcp-add" type="button" class="primary mcp-add">＋ 添加 MCP</button>
+            <ul id="mcp-list" class="mcp-list">
+                <li class="placeholder">加载中…</li>
+            </ul>
+        </section>
+        <section class="guide">
+            <h2>本地 API<span class="guide-note">（配置后注册为工具）</span></h2>
+            <button id="api-add" type="button" class="primary mcp-add">＋ 添加 API</button>
+            <ul id="api-list" class="mcp-list">
+                <li class="placeholder">加载中…</li>
+            </ul>
+        </section>
+        <section class="guide">
+            <h2>可用工具<span class="guide-note">（统一在管理面板中标注）</span></h2>
+            <div class="tool-summary">
+                <div class="tool-summary-item"><b id="tool-total">—</b><span>全部</span></div>
+                <div class="tool-summary-item"><b id="tool-danger-count">0</b><span>危险</span></div>
+                <div class="tool-summary-item"><b id="tool-source-count">—</b><span>来源</span></div>
+            </div>
+            <button id="tool-manage" type="button" class="primary tool-manage">管理工具</button>
+        </section>
+        <p class="model">会话 <code id="session-label">—</code></p>
+        <details class="guide">
+            <summary>试一试</summary>
+            <button type="button" data-api-prompt="你好，你是谁呀？">自我介绍</button>
+            <button type="button" data-api-prompt="用三句话解释什么是 ReAct Agent。">解释 ReAct</button>
+            <button type="button" data-api-prompt="帮我列一个 Java 学习计划大纲。">生成大纲</button>
+            <p>本页直接调用 <code>/api/chat</code>，按 SSE 逐事件回显 ChatEvent 增量文本。</p></details>
+    </aside>
+    <section class="chat">
+        <div class="chat-heading">
+            <div><h1>ChatEvent 流式对话</h1>
+                <p id="session-desc"></p></div>
+            <span id="status" class="badge">就绪</span></div>
+        <div id="messages" aria-live="polite"></div>
+        <form id="compose"><label class="sr-only" for="prompt">消息</label><textarea id="prompt" rows="2"
+                                                                                     placeholder="输入消息；Enter 发送，Shift + Enter 换行"
+                                                                                     required
+                                                                                     maxlength="8000"></textarea>
+            <button id="send" class="primary">发送</button>
+            <button id="stop" type="button" class="danger" hidden>停止</button>
+        </form>
+    </section>
+    <section class="history">
+        <div class="history-heading"><h2>事件流</h2><span>已接收</span></div>
+        <dl>
+            <div>
+                <dt>事件总数</dt>
+                <dd id="count">0</dd>
+            </div>
+            <div>
+                <dt>工具调用</dt>
+                <dd id="tools">0</dd>
+            </div>
+            <div>
+                <dt>当前状态</dt>
+                <dd id="state">就绪</dd>
+            </div>
+        </dl>
+        <p class="hint">点击条目查看原始 ChatEvent；incremental=false 表示最终完整文本。</p>
+        <ol id="trace"></ol>
+    </section>
+</main>
+<main id="panel-kb" hidden>
+    <aside>
+        <button id="kb-new" class="primary" type="button">＋ 新建知识库对话</button>
+        <label for="kb-space">知识库空间</label>
+        <input id="kb-space" type="number" min="1" inputmode="numeric" placeholder="留空 = 全部空间">
+        <p class="model">会话 <code id="kb-session">—</code></p>
+        <section class="guide">
+            <h2>透传说明</h2>
+            <p>本页直接调用远程知识库 Agent，按 SSE 原样转发，不经过本地模型，也不写入本地会话。</p>
+        </section>
+        <details class="guide">
+            <summary>试一试</summary>
+            <button type="button" data-kb-prompt="文档里幻觉的成因有哪些？">幻觉成因</button>
+            <button type="button" data-kb-prompt="知识库里对这个问题是怎么规定的？">制度规定</button>
+        </details>
+    </aside>
+    <section class="chat">
+        <div class="chat-heading">
+            <div><h1>企业知识库问答</h1>
+                <p id="kb-desc"></p></div>
+            <span id="kb-status" class="badge">就绪</span></div>
+        <div id="notice-kb" role="status" aria-live="polite"></div>
+        <div id="kb-messages" aria-live="polite"></div>
+        <form id="kb-compose"><label class="sr-only" for="kb-prompt">问题</label><textarea id="kb-prompt" rows="2"
+                                                                                         placeholder="输入问题；Enter 发送，Shift + Enter 换行"
+                                                                                         required
+                                                                                         maxlength="8000"></textarea>
+            <button id="kb-send" class="primary">发送</button>
+            <button id="kb-stop" type="button" class="danger" hidden>停止</button>
+        </form>
+    </section>
+</main>
+<dialog id="detail">
+    <button id="close-detail">关闭</button>
+    <h2>原生事件</h2>
+    <pre id="payload"></pre>
+</dialog>
+<dialog id="mcp-dialog" class="mcp-dialog">
+    <form id="mcp-form">
+        <h2 id="mcp-dialog-title">添加 MCP 服务</h2>
+        <label>名称
+            <input id="mcp-name" required maxlength="64" autocomplete="off" placeholder="如 filesystem">
+        </label>
+        <label>传输方式
+            <select id="mcp-transport">
+                <option value="stdio">STDIO</option>
+                <option value="sse">SSE</option>
+                <option value="http">HTTP</option>
+            </select>
+        </label>
+        <label class="mcp-check">
+            <input id="mcp-enabled" type="checkbox" checked> 启用该 MCP 服务
+        </label>
+        <label>连接失败重试次数
+            <input id="mcp-retry" type="number" min="0" max="10" step="1" value="3">
+        </label>
+        <div class="mcp-fields" data-transport="stdio">
+            <label>启动命令
+                <input id="mcp-command" autocomplete="off" placeholder="如 npx">
+            </label>
+            <label>启动参数（每行一个）
+                <textarea id="mcp-args" rows="3" placeholder="-y&#10;@modelcontextprotocol/server-filesystem"></textarea>
+            </label>
+            <label>环境变量（每行 KEY=VALUE）
+                <textarea id="mcp-env" rows="2" placeholder="KEY=VALUE"></textarea>
+            </label>
+        </div>
+        <div class="mcp-fields" data-transport="remote">
+            <label>服务地址
+                <input id="mcp-url" autocomplete="off" placeholder="https://example.com/sse">
+            </label>
+            <label>认证类别（对应登录认证中的类别）
+                <select id="mcp-category">
+                    <option value="">无需认证</option>
+                    <option value="一线通">一线通</option>
+                    <option value="其它">其它</option>
+                </select>
+            </label>
+            <label>查询参数（每行 KEY=VALUE）
+                <textarea id="mcp-query" rows="2" placeholder="token=abc123"></textarea>
+            </label>
+        </div>
+        <p id="mcp-error" class="mcp-error" hidden></p>
+        <div class="mcp-actions">
+            <button type="button" id="mcp-cancel">取消</button>
+            <button type="submit" id="mcp-submit" class="primary">保存</button>
+        </div>
+    </form>
+</dialog>
+<dialog id="api-dialog" class="mcp-dialog">
+    <form id="api-form">
+        <h2 id="api-dialog-title">添加本地 API</h2>
+        <label>工具名称
+            <input id="api-name" required maxlength="64" autocomplete="off" placeholder="如 query_local_order">
+        </label>
+        <label>工具描述（说明何时调用）
+            <textarea id="api-description" rows="2" required
+                      placeholder="当用户询问本地系统中的订单、库存或客户信息时调用"></textarea>
+        </label>
+        <label>请求方法
+            <select id="api-method">
+                <option value="GET">GET</option>
+                <option value="POST">POST</option>
+                <option value="PUT">PUT</option>
+                <option value="PATCH">PATCH</option>
+                <option value="DELETE">DELETE</option>
+            </select>
+        </label>
+        <label>接口地址
+            <input id="api-url" required autocomplete="off"
+                   placeholder="http://127.0.0.1:9090/api/orders?keyword={keyword}">
+        </label>
+        <label>认证类别（对应登录认证中的类别）
+            <select id="api-category">
+                <option value="一线通">一线通</option>
+                <option value="其它">其它</option>
+                <option value="">不带认证</option>
+            </select>
+        </label>
+        <label>参数定义（JSON 数组，可直接粘贴）
+            <textarea id="api-params" rows="6"
+                      placeholder="[&#10;  {&#10;    &quot;name&quot;: &quot;cjh&quot;,&#10;    &quot;type&quot;: &quot;string&quot;,&#10;    &quot;required&quot;: true,&#10;    &quot;in&quot;: &quot;query&quot;,&#10;    &quot;description&quot;: &quot;车架号，例如 LZZ5EXND8SA123456&quot;&#10;  }&#10;]"></textarea>
+        </label>
+        <label class="mcp-check">
+            <input id="api-enabled" type="checkbox" checked> 启用该 API 工具
+        </label>
+        <p id="api-error" class="mcp-error" hidden></p>
+        <div class="mcp-actions">
+            <button type="button" id="api-cancel">取消</button>
+            <button type="submit" id="api-submit" class="primary">保存</button>
+        </div>
+    </form>
+</dialog>
+<dialog id="auth-dialog" class="mcp-dialog">
+    <div id="auth-list-view">
+        <h2>管理 Token</h2>
+        <div class="auth-toolbar">
+            <button type="button" id="auth-add" class="primary">新增 Token</button>
+        </div>
+        <p id="auth-list-message" class="auth-message" hidden></p>
+        <div id="auth-list" class="auth-list"></div>
+        <div class="mcp-actions">
+            <button type="button" id="auth-close">关闭</button>
+        </div>
+    </div>
+    <form id="auth-form" hidden>
+        <h2 id="auth-form-title">新增 Token</h2>
+        <label>类别
+            <select id="auth-category">
+                <option value="一线通">一线通</option>
+                <option value="其它">其它</option>
+            </select>
+        </label>
+        <label>Token
+            <textarea id="auth-token" class="auth-token-input" rows="3" autocomplete="off"
+                      placeholder="粘贴该类别的鉴权 Token"></textarea>
+        </label>
+        <p id="auth-token-status" class="auth-token-status" hidden></p>
+        <p id="auth-message" class="auth-message" hidden></p>
+        <div class="mcp-actions">
+            <button type="button" id="auth-cancel">取消</button>
+            <button type="submit" id="auth-submit" class="primary">保存</button>
+        </div>
+    </form>
+</dialog>
+<dialog id="tool-dialog" class="tool-dialog">
+    <div class="tool-panel">
+        <header class="tool-panel-head">
+            <div>
+                <h2>工具管理</h2>
+                <p id="tool-panel-summary">加载中…</p>
+            </div>
+            <button id="tool-panel-close" type="button">关闭</button>
+        </header>
+        <div class="tool-toolbar">
+            <input id="tool-search" class="tool-search" type="search" placeholder="搜索工具名或描述" autocomplete="off">
+            <div class="tool-toolbar-row">
+                <div id="tool-filters" class="tool-filters" role="group" aria-label="工具标注筛选">
+                    <button type="button" class="tool-filter active" data-filter="all">全部</button>
+                    <button type="button" class="tool-filter" data-filter="dangerous">危险</button>
+                    <button type="button" class="tool-filter" data-filter="normal">普通</button>
+                </div>
+                <select id="tool-source-filter" class="tool-select" aria-label="工具来源">
+                    <option value="all">全部来源</option>
+                    <option value="mcp">MCP</option>
+                    <option value="local">本地 API</option>
+                    <option value="builtin">内置工具</option>
+                </select>
+                <select id="tool-sort" class="tool-select" aria-label="工具排序">
+                    <option value="source">按来源</option>
+                    <option value="name">按名称</option>
+                    <option value="dangerous">按标注</option>
+                </select>
+            </div>
+        </div>
+        <div class="tool-batch">
+            <span id="tool-batch-info" class="tool-batch-info">—</span>
+            <button id="tool-batch-clear" type="button">取消全部危险</button>
+        </div>
+        <div id="tool-list" class="tool-list">
+            <div class="tool-placeholder">加载中…</div>
+        </div>
+    </div>
+</dialog>
+<script src="/chat-api.js?v=52" type="module"></script>
+</body>
+</html>

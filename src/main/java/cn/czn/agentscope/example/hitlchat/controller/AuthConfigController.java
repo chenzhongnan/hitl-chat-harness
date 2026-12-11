@@ -1,0 +1,94 @@
+package cn.czn.agentscope.example.hitlchat.controller;
+
+import cn.czn.agentscope.example.hitlchat.repository.AuthConfigRepository;
+import cn.czn.agentscope.example.hitlchat.repository.AuthConfigRepository.AuthConfig;
+import cn.czn.agentscope.example.hitlchat.service.AuthTokenService;
+import cn.czn.agentscope.example.hitlchat.service.McpService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.ResponseEntity;
+import org.springframework.util.StringUtils;
+import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 认证配置接口，按“类别”维护多套 token。
+ */
+@RestController
+@RequestMapping("/api/auth-config")
+@RequiredArgsConstructor
+public class AuthConfigController {
+
+    private final AuthConfigRepository repository;
+
+    private final AuthTokenService authTokenService;
+
+    private final McpService mcpService;
+
+    /**
+     * 不传类别时返回全部类别的配置；传类别时只返回该类别的配置。
+     */
+    @GetMapping
+    public Object get(@RequestParam(required = false) String category) {
+        if (StringUtils.hasText(category)) {
+            return toView(repository.findByCategory(AuthTokenService.normalizeCategory(category)).orElse(null));
+        }
+        List<Map<String, Object>> views = new ArrayList<>();
+        for (AuthConfig config : repository.findAll()) {
+            views.add(toView(config));
+        }
+        return views;
+    }
+
+    @PutMapping
+    public ResponseEntity<?> save(@RequestBody AuthConfigRequest request) {
+        try {
+            String previousCategory = request.id() == null ? null
+                    : repository.findById(request.id()).map(AuthConfig::category).orElse(null);
+            AuthConfig config = authTokenService.saveToken(request.id(), request.category(), request.token());
+            // 异步重连使用该 Token 的 MCP；编辑时若改了类别，新旧类别都刷新
+            mcpService.refreshByCategory(previousCategory, config.category());
+            return ResponseEntity.ok(toView(config));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
+
+    private Map<String, Object> toView(AuthConfig config) {
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("id", config == null ? null : config.id());
+        view.put("category", config == null ? null : config.category());
+        // 完整 token 供弹窗展示与手工维护
+        String token = config == null ? null : config.token();
+        view.put("token", token);
+        view.put("tokenExpiresAt", AuthTokenService.jwtExpirationMillis(token));
+        return view;
+    }
+
+    /**
+     * 按类别删除 token 配置。
+     */
+    @DeleteMapping
+    public ResponseEntity<?> delete(@RequestParam String category) {
+        try {
+            String actualCategory = AuthTokenService.normalizeCategory(category);
+            repository.deleteByCategory(actualCategory);
+            mcpService.refreshByCategory(actualCategory);
+            return ResponseEntity.ok(Map.of("category", actualCategory));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("message", e.getMessage()));
+        }
+    }
+
+    public record AuthConfigRequest(Long id, String category, String token) {
+    }
+}

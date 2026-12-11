@@ -1,0 +1,867 @@
+package cn.czn.agentscope.example.hitlchat.service;
+
+import cn.czn.agentscope.example.hitlchat.dto.ChatEvent;
+import cn.czn.agentscope.example.hitlchat.hook.ToolConfirmationHook;
+import cn.czn.agentscope.example.hitlchat.prompt.AgentPrompts;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentResultEvent;
+import io.agentscope.core.event.ConfirmResult;
+import io.agentscope.core.event.RequestStopEvent;
+import io.agentscope.core.event.RequireUserConfirmEvent;
+import io.agentscope.core.event.TextBlockDeltaEvent;
+import io.agentscope.core.event.ToolCallDeltaEvent;
+import io.agentscope.core.event.ToolCallEndEvent;
+import io.agentscope.core.event.ToolResultEndEvent;
+import io.agentscope.core.event.ToolResultTextDeltaEvent;
+import io.agentscope.core.message.ContentBlock;
+import io.agentscope.core.message.GenerateReason;
+import io.agentscope.core.message.Msg;
+import io.agentscope.core.message.MsgRole;
+import io.agentscope.core.message.TextBlock;
+import io.agentscope.core.message.ToolCallState;
+import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolResultState;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.Model;
+import io.agentscope.core.permission.PermissionContextState;
+import io.agentscope.core.permission.PermissionMode;
+import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.AgentStateStore;
+import io.agentscope.core.tool.AgentTool;
+import io.agentscope.core.tool.Toolkit;
+import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
+import io.agentscope.extensions.model.ollama.OllamaChatModel;
+import io.agentscope.extensions.model.openai.OpenAIChatModel;
+import io.agentscope.harness.agent.HarnessAgent;
+import io.agentscope.harness.agent.memory.MemoryConfig;
+import io.agentscope.harness.agent.memory.compaction.CompactionConfig;
+import io.agentscope.harness.agent.subagent.SubagentDeclaration;
+import jakarta.annotation.PostConstruct;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
+
+
+@RequiredArgsConstructor
+@Service
+@Slf4j
+public class AgentService {
+
+    private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
+    /**
+     * Agent 名称，同时作为工作区会话记忆的一级目录
+     */
+    public static final String AGENT_NAME = "HITL CHAT";
+
+    private static final String STATE_KEY = "agent_state";
+
+    /**
+     * MCP 工具在框架内默认非只读，每次调用都会返回 ASK；危险工具确认由
+     * {@link ToolConfirmationHook} 按前端勾选的清单处理，因此这里关闭框架侧的权限弹窗。
+     */
+    private static final PermissionContextState PERMISSION_CONTEXT =
+            PermissionContextState.builder()
+                    .mode(PermissionMode.BYPASS)
+                    .build();
+
+
+    /**
+     * 会话运行时状态与历史消息全部持久化到工作区，不使用内存会话存储
+     */
+    private final Map<String, HarnessAgent> runningAgent = new ConcurrentHashMap<>();
+
+    /**
+     * 工作区 Markdown 会话记忆
+     */
+    private final WorkspaceSessionStore workspaceSessionStore;
+
+    private final OllamaChatModel ollamaChatModel;
+
+    private final OpenAIChatModel openAIChatModel;
+
+    private final DashScopeChatModel dashScopeChatModel;
+
+    private final Toolkit toolkit;
+
+    /**
+     * 危险工具清单：前端可勾选，持久化到工作区，重启后保留
+     */
+    private final DangerousToolStore dangerousToolStore;
+
+    /**
+     * 工作区根目录：Harness 从 AGENTS.md、knowledge/KNOWLEDGE.md、MEMORY.md 注入上下文，
+     * 并从 skills 目录加载技能包
+     */
+    @Value("${chat.workspace:workspace}")
+    private String workspacePath;
+
+    @Value("${harness.agent-id:hitl-chat}")
+    private String harnessAgentId;
+
+    @Value("${harness.compaction.trigger-messages:40}")
+    private int compactionTriggerMessages;
+
+    @Value("${harness.compaction.keep-messages:12}")
+    private int compactionKeepMessages;
+
+    @Value("${harness.memory.retention-days:30}")
+    private int memoryRetentionDays;
+
+    /**
+     * Harness 内置工具说明：启动时用探针 Agent 采集，供前端工具列表展示
+     */
+    private volatile Map<String, String> harnessToolDescriptions = Map.of();
+
+    public HarnessAgent createAgent(String modelType, String userId, String sessionId, String userMessage) {
+        HarnessAgent agent = buildAgent(resolveModel(modelType), userMessage);
+        handleAgent(agent, userId, sessionId);
+        // 历史会话的 AgentState 中保存的是旧的 default 权限模式，加载后会覆盖构建期配置，这里统一替换
+        agent.setPermissionMode(userId, sessionId, PermissionMode.BYPASS);
+        return agent;
+    }
+
+    /**
+     * 按 HarnessAgent 要求构建运行实例。
+     *
+     * <p>与原项目保持一致的部分：toolkit.copy()、WorkspaceSessionStore、ToolConfirmationHook、
+     * BYPASS 权限模式。Harness 新增：工作区上下文（AGENTS.md / knowledge / MEMORY.md）、
+     * 长期记忆、会话压缩、skills、子代理。</p>
+     */
+    private HarnessAgent buildAgent(Model model, String userMessage) {
+        return HarnessAgent.builder()
+                //agent name是必填项，如果不存在会报错
+                .name(AGENT_NAME)
+                .agentId(harnessAgentId)
+                // 按本轮问题命中的工具类别选择提示词；Harness 会再叠加工作区上下文
+                .sysPrompt(AgentPrompts.systemPrompt(userMessage))
+                //model是线程安全的，不需要每次调用createAgent方法时都创建一个新的model
+                .model(model)
+                //toolkit不是线程安全的，每次调用createAgent方法时，都需要使用copy()方法创建一个新的toolkit
+                .toolkit(toolkit.copy())
+                .stateStore(sessionStore())
+                // 危险工具执行前挂起，等待用户确认（与原项目一致的 HITL 中间件）
+                .middleware(new ToolConfirmationHook(dangerousToolStore.all()))
+                .permissionContext(PERMISSION_CONTEXT)
+                // 工作区：AGENTS.md、knowledge/KNOWLEDGE.md、MEMORY.md 自动进入上下文，skills 自动加载
+                .workspace(Path.of(workspacePath))
+                // 长期记忆：会话结束后把要点沉淀到 workspace/memory 与 MEMORY.md
+                .memory(MemoryConfig.builder()
+                        .model(model)
+                        .sessionRetentionDays(memoryRetentionDays)
+                        .build())
+                // 会话压缩：消息数超阈值时保留最近对话，较早内容由模型汇总
+                .compaction(CompactionConfig.builder()
+                        .triggerMessages(compactionTriggerMessages)
+                        .keepMessages(compactionKeepMessages)
+                        .flushBeforeCompact(true)
+                        .model(model)
+                        .build())
+                // 子代理：只允许车辆台账只读查询工具，避免子代理绕过危险工具确认
+                .subagent(SubagentDeclaration.builder()
+                        .name("truck-data-analyst")
+                        .description("车辆台账数据查询与统计分析子代理")
+                        .inlineAgentsBody("""
+                                你是车辆台账数据子代理。只使用 truck_wide_get、truck_wide_search、
+                                truck_wide_stats 查询真实数据；数字必须来自工具返回，禁止编造；
+                                统计类问题先报总量，再按分组完整列出；明细类问题报总数并摘取关键字段。
+                                """)
+                        .tools(List.of("truck_wide_get", "truck_wide_search", "truck_wide_stats",
+                                "get_current_time"))
+                        .maxIters(12)
+                        .inheritParentPermissions(true)
+                        .build())
+                // MCP 继续由数据库 + McpService 注册，关闭 Harness tools.json 避免重复注册
+                .disableToolsConfig()
+                // 不启用文件系统 / shell / web 工具：保持与原项目一致的工具面，避免绕过确认执行本机命令
+                .disableFilesystemTools()
+                .disableShellTool()
+                .disableWebTools()
+                // 会话状态仍由 WorkspaceSessionStore 统一管理，关闭 Harness 自己的会话持久化
+                .disableSessionPersistence()
+                .build();
+    }
+
+    /**
+     * 启动时构建一个探针 Agent，采集 Harness 内置工具（技能、记忆等）的名称与描述。
+     * 探针只读取工具清单，不会发起模型调用或会话请求。
+     */
+    @PostConstruct
+    void initHarnessToolCatalog() {
+        try (HarnessAgent probe = buildAgent(resolveModel("DASHSCOPE"), "")) {
+            Map<String, String> descriptions = new LinkedHashMap<>();
+            for (String toolName : probe.getToolkit().getToolNames()) {
+                AgentTool tool = probe.getToolkit().getTool(toolName);
+                descriptions.put(toolName, tool == null ? "" : tool.getDescription());
+            }
+            harnessToolDescriptions = descriptions;
+            log.info("Harness 工具目录初始化完成，共 {} 个工具", descriptions.size());
+        } catch (Exception e) {
+            log.warn("Harness 工具目录初始化失败，工具列表仅显示共享 Toolkit", e);
+        }
+    }
+
+    private void handleAgent(
+            HarnessAgent agent,
+            String userId,
+            String sessionId) {
+        //会话开始时，存在流式输出的agent，将agent放到runningAgent中，可以进行中断
+        runningAgent.put(agentKey(userId, sessionId), agent);
+        // 会话开始时，从工作区会话记忆恢复上下文
+        prepareSession(userId, sessionId);
+    }
+
+    public Flux<ChatEvent> chat(String modelType, String userId, String sessionId, String message) {
+        // 仍有危险工具等待确认时，不允许直接发起新一轮对话；已产生工具结果（含拒绝的 DENIED 结果）的调用不算待确认
+        if (!askingToolCalls(userId, sessionId, null).isEmpty()) {
+            return Flux.just(
+                    ChatEvent.error("当前会话存在待确认的危险工具调用，请先同意或拒绝后再继续对话"),
+                    ChatEvent.complete());
+        }
+        //创建一个HarnessAgent，每次会话都创建一个新的agent，避免会话之间的状态干扰
+        HarnessAgent agent = createAgent(modelType, userId, sessionId, message);
+
+        return Flux.defer(() -> {
+                    // 用 sessionId 定位会话：同一会话的多轮消息由 AgentState 自动加载与保存
+                    RuntimeContext context = RuntimeContext.builder()
+                            .userId(userId)
+                            .sessionId(sessionId)
+                            .build();
+                    // 工具参数和结果都是分片下发的，按 toolCallId 累积，结束时一次性推送
+                    Map<String, StringBuilder> toolArgs = new HashMap<>();
+                    Map<String, StringBuilder> toolResults = new HashMap<>();
+                    return handleStreamResult(agent, userId, sessionId,
+                            agent.streamEvents(Msg.builder().textContent(message).build(), context),
+                            toolArgs,
+                            toolResults);
+                   /* return agent.streamEvents(Msg.builder().textContent(message).build(), context)
+                            .doFirst(() -> log.info("agent.streamEvents - 会话 {} 对话开始", sessionId))
+                            .flatMap(event ->
+                                    //转换event为前端接收的ChatEvent
+                                    Mono.justOrEmpty(convertEventToChatEvent(event, toolArgs, toolResults)))
+                            //流式输出完成后，返回完成信息，先于doFinally被调用
+                            .concatWith(Flux.just(ChatEvent.complete()))
+                            //流式输出结束调用此方法，将会话记忆写回工作区 workspace/{agent}/{userId}/{sessionId}/session.md
+                            .doFinally(signalType -> {
+                                // 会话记忆写回工作区 workspace/{agent}/{userId}/{sessionId}/session.md
+                                persistSession(userId, sessionId);
+                                //会话结束移除正在流式输出的agent
+                                runningAgent.remove(agentKey(userId, sessionId));
+                                log.info("agent.streamEvents - 会话 {} 对话结束，信号类型：{}", sessionId, signalType);
+                            });*/
+                })
+                .doFirst(() -> log.info("Flux.defer() - 用户 {} 会话 {} 对话开始", userId, sessionId))
+                //抛出异常时，调用此方法
+                .doOnError(error -> log.error("Flux.defer() - 用户 {} 会话 {} 对话失败", userId, sessionId, error))
+                .onErrorResume(throwable -> Flux.just(
+                        //流式输出异常时，返回异常信息，包含异常信息和完成信息
+                        ChatEvent.error(StringUtils.hasText(throwable.getMessage())
+                                ? throwable.getMessage()
+                                : throwable.getClass().getSimpleName()),
+                        ChatEvent.complete()))
+                .doFinally(signalType ->
+                        log.info("Flux.defer() - 用户 {} 会话 {} 对话结束，信号类型：{}", userId, sessionId, signalType));
+    }
+
+    /**
+     * 处理流式事件结果，将事件转换为前端接收的ChatEvent
+     *
+     * @param agent       会话agent
+     * @param userId      用户标识
+     * @param sessionId   会话标识
+     * @param eventFlux   事件流
+     * @param toolArgs    工具参数
+     * @param toolResults 工具结果
+     * @return 前端接收的ChatEvent流
+     */
+    private Flux<ChatEvent> handleStreamResult(
+            HarnessAgent agent,
+            String userId,
+            String sessionId,
+            Flux<AgentEvent> eventFlux,
+            Map<String, StringBuilder> toolArgs,
+            Map<String, StringBuilder> toolResults) {
+        // 命中危险工具时会挂起等待确认，此时不能移除 agent
+        //true表示需要需要保留agent，false表示可以移除agent
+        AtomicBoolean awaitingConfirm = new AtomicBoolean(false);
+        // 中间件产生的 RequireUserConfirmEvent 不会进入 streamEvents 的事件汇，需流结束后兜底补发
+        // 确认事件（来自前端）不会重复进入此 Flux，true 表示已补发事件信息,无须再补发；false表示未补发事件信息
+        AtomicBoolean confirmSent = new AtomicBoolean(false);
+        return eventFlux.doFirst(() -> log.info("agent.streamEvents - 用户 {} 会话 {} 对话开始", userId, sessionId))
+                .flatMap(event ->
+                        //转换event为前端接收的ChatEvent
+                        Mono.justOrEmpty(convertEventToChatEvent(
+                                event, toolArgs, toolResults, awaitingConfirm, confirmSent)))
+                // 中间件的确认事件不在事件流中，流结束时从 AgentState 兜底补发 TOOL_CONFIRM
+                .concatWith(Flux.defer(() -> {
+                    if (confirmSent.get()) {
+                        return Flux.<ChatEvent>empty();
+                    }
+                    //获取需要确认且没有调用结果的列表
+                    List<Map<String, Object>> pending = pendingConfirmations(userId, sessionId);
+                    if (pending.isEmpty()) {
+                        return Flux.<ChatEvent>empty();
+                    }
+                    //如果没有补发事件信息，且在state中查到存在待确认、无调用结果的工具调用，则补发事件信息，将confirmSent设为true；
+                    // 同时将保留agent，将awaitingConfirm设为true
+                    awaitingConfirm.set(true);
+                    confirmSent.set(true);
+                    log.info("用户 {} 会话 {} 危险工具待确认，补发 TOOL_CONFIRM：{}", userId, sessionId,
+                            pending.stream().map(item -> item.get("toolName")).toList());
+                    return Flux.just(ChatEvent.toolConfirm(pending).withSource("AgentState"));
+                }))
+                //流式输出完成后，返回完成信息，先于doFinally被调用
+                .concatWith(Flux.just(ChatEvent.complete()))
+                //流式输出结束调用此方法，将会话记忆写回工作区 workspace/{agent}/{userId}/{sessionId}/session.md
+                .doFinally(signalType -> {
+                    // 会话记忆写回工作区 workspace/{agent}/{userId}/{sessionId}/session.md
+                    persistSession(userId, sessionId);
+                    if (awaitingConfirm.get()) {
+                        log.info("用户 {} 会话 {} 等待危险工具确认，保留运行中的 agent", userId, sessionId);
+                        return;
+                    }
+                    //会话结束移除正在流式输出的agent
+                    runningAgent.remove(agentKey(userId, sessionId));
+                    log.info("agent.streamEvents - 用户 {} 会话 {} 对话结束，信号类型：{}", userId, sessionId, signalType);
+                });
+    }
+    /**
+     * 工作区文件存储的 AgentState，用于读写会话上下文。
+     */
+    private AgentStateStore sessionStore() {
+        return workspaceSessionStore.agentStateStore(AGENT_NAME);
+    }
+
+    private Model resolveModel(String modelType) {
+        return switch (modelType) {
+            case "LOCAL" -> ollamaChatModel;
+            case "DASHSCOPE" -> dashScopeChatModel;
+            case "OPENAI" -> openAIChatModel;
+            default -> throw new IllegalArgumentException("Unknown model type: " + modelType);
+        };
+    }
+
+    /**
+     * 将 AgentScope 的单个事件转换为前端使用的 ChatEvent，无事可发时返回 null。
+     * @param event AgentScope 事件
+     * @param toolArgs 工具参数，用于累积工具参数增量，工具调用结束时统一推送，由大模型生成并推送至agent
+     * @param toolResults 工具结果，用于累积工具结果增量，工具结果结束时统一推送，toolResults由本地方法生成，
+     *                    并将toolResults发送至大模型，大模型分析推理后返回结果至前端输出
+     * @param awaitingConfirm 是否等待确认，用于判断是否需要保留agent
+     * @param confirmSent 是否已补发确认事件，用于判断是否需要补发确认事件
+     */
+    private ChatEvent convertEventToChatEvent(AgentEvent event,
+                                              Map<String, StringBuilder> toolArgs,
+                                              Map<String, StringBuilder> toolResults,
+                                              AtomicBoolean awaitingConfirm,
+                                              AtomicBoolean confirmSent) {
+        return switch (event) {
+            // 正文增量：逐段推送，incremental=true
+            case TextBlockDeltaEvent e when StringUtils.hasText(e.getDelta()) ->
+                    ChatEvent.text(e.getDelta(), true).withSource(e.getClass().getSimpleName());
+            // 工具参数增量：先累积，等调用结束时统一推送
+            case ToolCallDeltaEvent e -> {
+                toolArgs.computeIfAbsent(e.getToolCallId(), key -> new StringBuilder()).append(e.getDelta());
+                yield null;
+            }
+            // 工具调用结束：推送工具名、id 和完整参数
+            case ToolCallEndEvent e -> {
+                StringBuilder args = toolArgs.remove(e.getToolCallId());
+                //yield 语句：返回一个值并退出当前的 switch 表达式
+                yield ChatEvent.toolUse(e.getToolCallId(), e.getToolCallName(),
+                                parseToolInput(args == null ? null : args.toString()))
+                        .withSource(e.getClass().getSimpleName());
+            }
+            // 工具结果增量：先累积，等结果结束时统一推送
+            case ToolResultTextDeltaEvent e -> {
+                toolResults.computeIfAbsent(e.getToolCallId(), key -> new StringBuilder()).append(e.getDelta());
+                yield null;
+            }
+            // 工具结果结束：推送完整结果
+            case ToolResultEndEvent e -> {
+                StringBuilder result = toolResults.remove(e.getToolCallId());
+                yield ChatEvent.toolResult(e.getToolCallId(), e.getToolCallName(),
+                                result == null ? "" : result.toString(),
+                                e.getState() == null ? null : e.getState().name())
+                        .withSource(e.getClass().getSimpleName());
+            }
+            // 最终结果：完整文本，incremental=false（等价旧 API 的 !event.isLast()）
+            case AgentResultEvent e -> {
+                // 兜底：结果因等待危险工具确认而暂停时，同样保留运行中的 agent
+                if (e.getResult() != null
+                        && e.getResult().getGenerateReason() == GenerateReason.PERMISSION_ASKING) {
+                    awaitingConfirm.set(true);
+                }
+                String content = Optional.ofNullable(e.getResult().getContentBlocks(TextBlock.class))
+                        .stream()
+                        .filter(v -> !v.isEmpty())
+                        .flatMap(List::stream)
+                        .map(TextBlock::getText)
+                        .collect(Collectors.joining());
+                yield StringUtils.hasText(content)
+                        ? ChatEvent.text(content, false).withSource(e.getClass().getSimpleName())
+                        : null;
+            }
+            // 危险工具待确认：挂起标记 + 推送待确认工具调用
+            case RequireUserConfirmEvent e -> {
+                awaitingConfirm.set(true);
+                confirmSent.set(true);
+                List<Map<String, Object>> pending = e.getToolCalls().stream()
+                        .map(call -> {
+                            Map<String, Object> item = new LinkedHashMap<>();
+                            item.put("toolId", call.getId());
+                            item.put("toolName", call.getName());
+                            item.put("toolInput", call.getInput() == null ? Map.of() : call.getInput());
+                            item.put("dangerous", true);
+                            return item;
+                        })
+                        .toList();
+                yield ChatEvent.toolConfirm(pending).withSource(e.getClass().getSimpleName());
+            }
+            // 运行被停止（确认时由中间件触发），前端以 complete 收尾，无需额外事件
+            case RequestStopEvent e -> null;
+            default -> null;
+        };
+    }
+
+    /**
+     * 工具参数是 JSON 字符串，解析失败时把原文放进 raw 字段，避免丢信息。
+     */
+    private Map<String, Object> parseToolInput(String json) {
+        if (!StringUtils.hasText(json)) {
+            return Map.of();
+        }
+        try {
+            return OBJECT_MAPPER.readValue(json, new TypeReference<Map<String, Object>>() {
+            });
+        } catch (Exception ignored) {
+            return Map.of("raw", json);
+        }
+    }
+
+    /**
+     * 会话开始时准备上下文：内存中不存在该会话时，从工作区 Markdown 会话记忆恢复；
+     * 工作区也没有记录则新建空会话。
+     *
+     * @param sessionId 会话标识
+     */
+    private void prepareSession(String userId, String sessionId) {
+        if (sessionStore().get(userId, sessionId, STATE_KEY, AgentState.class).isPresent()) {
+            return;
+        }
+        List<Msg> context = workspaceSessionStore.readSession(AGENT_NAME, userId, sessionId).stream()
+                .map(message -> Msg.builder()
+                        .role("user".equals(message.get("role")) ? MsgRole.USER : MsgRole.ASSISTANT)
+                        .textContent(message.get("text"))
+                        .build())
+                .toList();
+        sessionStore().save(userId, sessionId, STATE_KEY,
+                AgentState.builder()
+                        .userId(userId)
+                        .sessionId(sessionId)
+                        .context(new ArrayList<>(context))
+                        .build());
+        if (!context.isEmpty()) {
+            log.info("会话 {} 已从工作区恢复 {} 条历史消息", sessionId, context.size());
+        }
+    }
+
+    /**
+     * 将当前会话记忆写入工作区 session.md。
+     * @param userId    用户标识
+     * @param sessionId 会话标识
+     */
+    private void persistSession(String userId, String sessionId) {
+        List<Map<String, String>> history = historyFromState(userId, sessionId);
+        if (history.isEmpty()) {
+            return;
+        }
+        workspaceSessionStore.saveSession(AGENT_NAME, userId, sessionId, history,
+                System.currentTimeMillis());
+    }
+
+    /*private String resolveUserId(String userId) {
+        return StringUtils.hasText(userId) ? userId : DEFAULT_USER_ID;
+    }*/
+
+    /**
+     * 删除单个会话：内存会话与工作区 session.md 同步删除。
+     * @param userId 用户 ID
+     * @param sessionId 会话 ID
+     * @return 是否真的删除了会话
+     */
+    public boolean deleteSession(String userId, String sessionId) {
+        String uid = userId;
+        if (!StringUtils.hasText(sessionId)) {
+            return false;
+        }
+        boolean deleted = false;
+        if (sessionStore().exists(uid, sessionId)) {
+            sessionStore().delete(uid, sessionId);
+            deleted = true;
+        }
+        if (workspaceSessionStore.deleteSession(AGENT_NAME, uid, sessionId)) {
+            deleted = true;
+        }
+        return deleted;
+    }
+
+    /**
+     * 清空指定用户的全部会话，内存与工作区同步清理。
+     * @param userId 用户 ID
+     * @return 删除的会话数量
+     */
+    public int clearSessions(String userId) {
+        String uid = userId;
+        Set<String> sessionIds = new HashSet<>(sessionStore().listSessionIds(uid));
+        sessionIds.addAll(workspaceSessionStore.listSessionIds(AGENT_NAME, uid));
+        sessionIds.forEach(id -> sessionStore().delete(uid, id));
+        workspaceSessionStore.clearUserSessions(AGENT_NAME, uid);
+        return sessionIds.size();
+    }
+
+    /**
+     * 列出指定用户的全部会话，按最近活跃时间倒序；标题取首条用户消息。
+     * @param userId 用户 ID
+     */
+    public List<Map<String, Object>> getSessionList(String userId) {
+        String uid = userId;
+        Set<String> sessionIds = new LinkedHashSet<>(sessionStore().listSessionIds(uid));
+        sessionIds.addAll(workspaceSessionStore.listSessionIds(AGENT_NAME, uid));
+        return sessionIds.stream()
+                .map(id -> {
+                    List<Map<String, String>> history = getSessionHistory(uid, id);
+                    String title = history.stream()
+                            .filter(item -> "user".equals(item.get("role")))
+                            .map(item -> item.get("text"))
+                            .findFirst()
+                            .orElse("新对话");
+                    if (title.length() > 16) {
+                        title = title.substring(0, 16);
+                    }
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("sessionId", id);
+                    item.put("title", title);
+                    item.put("messages", history.size());
+                    item.put("updatedAt",
+                            workspaceSessionStore.lastModifiedMillis(AGENT_NAME, uid, id));
+                    return item;
+                })
+                .sorted(Comparator.comparingLong((Map<String, Object> item) -> (Long) item.get("updatedAt")).reversed())
+                .toList();
+    }
+
+    /**
+     * 查询会话记忆：优先读取工作区 session.md，缺失时回退到内存会话。
+     * @param userId 用户 ID
+     * @param sessionId 会话 ID
+     */
+    public List<Map<String, String>> getSessionHistory(String userId, String sessionId) {
+        if (!StringUtils.hasText(sessionId)) {
+            return List.of();
+        }
+        List<Map<String, String>> history = workspaceSessionStore.readSession(AGENT_NAME, userId, sessionId);
+        return history.isEmpty() ? historyFromState(userId, sessionId) : history;
+    }
+
+    /**
+     * 从内存会话状态中提取用户与助手的文本消息。
+     * @param userId 用户 ID
+     * @param sessionId 会话 ID
+     */
+    private List<Map<String, String>> historyFromState(String userId, String sessionId) {
+        return sessionStore().get(userId, sessionId, STATE_KEY, AgentState.class)
+                .map(AgentState::getContext)
+                .orElse(List.of())
+                .stream()
+                .filter(msg -> msg.getRole() == MsgRole.USER || msg.getRole() == MsgRole.ASSISTANT)
+                .filter(msg -> StringUtils.hasText(msg.getTextContent()))
+                .map(msg -> Map.of(
+                        "role", msg.getRole() == MsgRole.USER ? "user" : "assistant",
+                        "text", msg.getTextContent()))
+                .toList();
+    }
+
+    /**
+     * 可用工具列表：名称、描述以及是否为危险工具，供前端展示与标识。
+     *
+     * <p>包含两部分：共享 Toolkit 中的业务/MCP 工具，以及 Harness 注入的内置工具
+     * （skills、memory 等）。后者由启动时的探针 Agent 采集。</p>
+     */
+    public List<Map<String, Object>> getToolNames() {
+        Map<String, String> tools = new LinkedHashMap<>(harnessToolDescriptions);
+        for (String toolName : toolkit.getToolNames()) {
+            AgentTool tool = toolkit.getTool(toolName);
+            if (tool != null) {
+                tools.put(toolName, tool.getDescription());
+            }
+        }
+        List<Map<String, Object>> toolInfo = new ArrayList<>();
+        tools.forEach((toolName, description) -> {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", toolName);
+            item.put("description", description);
+            item.put("dangerous", dangerousToolStore.isDangerous(toolName));
+            toolInfo.add(item);
+        });
+        return toolInfo;
+    }
+
+    /**
+     * 勾选/取消勾选危险工具并持久化；未知工具返回 false。
+     * @param toolName    工具名称
+     * @param dangerous   是否危险
+     */
+    public boolean setDangerousTool(String toolName, boolean dangerous) {
+        boolean known = toolkit.getTool(toolName) != null
+                || harnessToolDescriptions.containsKey(toolName);
+        if (!StringUtils.hasText(toolName) || !known) {
+            return false;
+        }
+        dangerousToolStore.setDangerous(toolName, dangerous);
+        return true;
+    }
+
+    /**
+     * 用户确认/拒绝危险工具后继续或终止本次对话。
+     *
+     * @param userId      用户 ID
+     * @param sessionId   会话 ID
+     * @param approved    true=同意执行，false=拒绝并终止
+     * @param toolCallIds 需要确认的工具调用 ID；为空时处理全部待确认调用
+     */
+    public Flux<ChatEvent> confirm(String userId,
+                                   String sessionId,
+                                   boolean approved,
+                                   List<String> toolCallIds) {
+        HarnessAgent agent = runningAgent.get(agentKey(userId, sessionId));
+        if (agent == null) {
+            // 服务重启等场景下 agent 已不存在：放弃待确认的调用，避免会话永久卡住
+            List<ToolUseBlock> stale = askingToolCalls(userId, sessionId, toolCallIds);
+            if (!stale.isEmpty()) {
+                denyToolCalls(userId, sessionId, stale);
+                persistSession(userId, sessionId);
+            }
+            return Flux.just(
+                    ChatEvent.text("待确认的调用已失效（服务可能已重启），已放弃执行该危险工具，可继续对话。", false),
+                    ChatEvent.complete());
+        }
+        return Flux.defer(() -> {
+            List<ToolUseBlock> askingCalls = askingToolCalls(userId, sessionId, toolCallIds);
+            if (askingCalls.isEmpty()) {
+                runningAgent.remove(agentKey(userId, sessionId));
+                return Flux.just(
+                        ChatEvent.error("待确认的工具调用已失效，请重新发起对话"),
+                        ChatEvent.complete());
+            }
+            if (!approved) {
+                denyToolCalls(userId, sessionId, askingCalls);
+                persistSession(userId, sessionId);
+                runningAgent.remove(agentKey(userId, sessionId));
+                log.info("用户 {} 会话 {} 拒绝执行危险工具 {}", userId, sessionId,
+                        askingCalls.stream().map(ToolUseBlock::getName).toList());
+                return Flux.just(
+                        ChatEvent.text("已拒绝执行危险工具，本次对话终止。", false),
+                        ChatEvent.complete());
+            }
+
+            RuntimeContext context = RuntimeContext.builder()
+                    .userId(userId)
+                    .sessionId(sessionId)
+                    .build();
+            // 同意执行的用户消息会写入 AgentState，作为确认记录
+            Msg confirmMsg = Msg.builder()
+                    .name(userId)
+                    .role(MsgRole.USER)
+                    .textContent("[工具确认] 同意执行危险工具 "
+                            + askingCalls.stream().map(ToolUseBlock::getName).collect(Collectors.joining(", ")))
+                    .metadata(Map.<String, Object>of(Msg.METADATA_CONFIRM_RESULTS,
+                            askingCalls.stream()
+                                    .map(call -> new ConfirmResult(true, call))
+                                    .toList()))
+                    .build();
+            log.info("用户 {} 会话 {} 同意执行危险工具 {}", userId, sessionId,
+                    askingCalls.stream().map(ToolUseBlock::getName).toList());
+            Map<String, StringBuilder> toolArgs = new HashMap<>();
+            Map<String, StringBuilder> toolResults = new HashMap<>();
+            return handleStreamResult(agent, userId, sessionId,
+                    agent.streamEvents(confirmMsg, context), toolArgs, toolResults);
+        }).onErrorResume(throwable -> Flux.just(
+                ChatEvent.error(StringUtils.hasText(throwable.getMessage())
+                        ? throwable.getMessage()
+                        : throwable.getClass().getSimpleName()),
+                ChatEvent.complete()));
+    }
+
+    /**
+     * 查询当前会话等待确认的危险工具调用，供页面刷新后恢复确认卡片。
+     * @param userId    用户标识
+     * @param sessionId 会话标识
+     * @return 待确认的危险工具调用列表
+     */
+    public List<Map<String, Object>> pendingConfirmations(String userId, String sessionId) {
+        return askingToolCalls(userId, sessionId, null).stream()
+                .map(call -> {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("toolId", call.getId());
+                    item.put("toolName", call.getName());
+                    item.put("toolInput", call.getInput() == null ? Map.of() : call.getInput());
+                    item.put("dangerous", true);
+                    return item;
+                })
+                .toList();
+    }
+
+    /**
+     * 从 AgentState 中找出标记为 ASKING 且尚未有工具结果的工具调用。
+     * @param userId    用户标识
+     * @param sessionId 会话标识
+     * @param toolCallIds 工具调用 ID 列表，为空时查询所有待确认工具调用
+     * @return 待确认的危险工具调用列表
+     */
+    private List<ToolUseBlock> askingToolCalls(String userId, String sessionId, List<String> toolCallIds) {
+        // 查询待确认工具调用时，若指定了工具调用 ID 列表，则仅返回这些 ID 对应的工具调用
+        Set<String> ids = toolCallIds == null ? Set.of() : new HashSet<>(toolCallIds);
+        List<Msg> context = sessionStore().get(userId, sessionId, STATE_KEY, AgentState.class)
+                .map(AgentState::getContext)
+                .orElse(List.of());
+        // answeredIds 包含已产生工具结果（含调用拒绝产生的 DENIED 结果）的所有工具调用 ID
+        // 已产生工具结果（含拒绝产生的 DENIED 结果）的调用不再视为待确认
+        Set<String> answeredIds = context.stream()
+                .flatMap(msg -> msg.getContent().stream())
+                .filter(ToolResultBlock.class::isInstance)
+                .map(ToolResultBlock.class::cast)
+                .map(ToolResultBlock::getId)
+                .collect(Collectors.toSet());
+                // 过滤出没有调用结果的context，也就是过滤出包含 ASKING 状态的且 ID 不在 answeredIds 中的工具调用，
+        return context.stream()
+                .flatMap(msg -> msg.getContent().stream())
+                .filter(ToolUseBlock.class::isInstance)
+                .map(ToolUseBlock.class::cast)
+                .filter(call -> call.getState() == ToolCallState.ASKING)
+                .filter(call -> !answeredIds.contains(call.getId()))
+                .filter(call -> ids.isEmpty() || ids.contains(call.getId()))
+                .toList();
+    }
+
+    /**
+     * 拒绝执行：把待确认工具调用标记为 DENIED 的工具结果写入 AgentState，
+     * 让历史记录中保留“终止调用”这一动作，并解除待确认状态。
+     */
+    private void denyToolCalls(String userId, String sessionId, List<ToolUseBlock> askingCalls) {
+        AgentState state = sessionStore().get(userId, sessionId, STATE_KEY, AgentState.class)
+                .orElseGet(() -> AgentState.builder()
+                        .userId(userId)
+                        .sessionId(sessionId)
+                        .context(new ArrayList<>())
+                        .build());
+        state.contextMutable().add(Msg.builder()
+                .name(userId)
+                .role(MsgRole.USER)
+                .textContent("[工具确认] 拒绝执行危险工具 "
+                        + askingCalls.stream().map(ToolUseBlock::getName).collect(Collectors.joining(", ")))
+                .build());
+        List<ContentBlock> results = askingCalls.stream()
+                .map(call -> (ContentBlock) ToolResultBlock.builder()
+                        .id(call.getId())
+                        .name(call.getName())
+                        .state(ToolResultState.DENIED)
+                        .output(TextBlock.builder()
+                                .text("用户拒绝执行该危险工具，本次对话已终止。")
+                                .build())
+                        .metadata(Map.<String, Object>of("decision", "DENIED"))
+                        .build())
+                .toList();
+        state.contextMutable().add(Msg.builder()
+                .name("tool")
+                .role(MsgRole.TOOL)
+                .content(results)
+                .build());
+        sessionStore().save(userId, sessionId, STATE_KEY, state);
+    }
+
+    /**
+     * 中断当前会话的运行
+     * @param userId 用户 ID
+     * @param sessionId 会话 ID
+     * @return 是否真的中断了运行
+     */
+    public boolean interrupt(String userId, String sessionId) {
+        //从正在运行的 Agent 中提取agent
+        HarnessAgent agent = runningAgent.get(agentKey(userId, sessionId));
+        //判断agent是否为空
+        if (agent == null) {
+            return false;
+        }
+        // 必须点名 userId、sessionId：无参 interrupt() 会打到 (__anon__, defaultSessionId) 槽位，打不断真正运行的会话
+        agent.interrupt(userId, sessionId);
+        return true;
+    }
+
+    /**
+     * 运行中 Agent 的索引键：同一用户、同一会话对应同一个 Agent
+     * @param userId 用户 ID
+     * @param sessionId 会话 ID
+     */
+    private String agentKey(String userId, String sessionId) {
+        return userId + ":" + sessionId;
+    }
+
+
+    /*
+     * `agent.stream(Msg)` （旧`StreamableAgent` API）返回的是`Flux<Event>` ，其中`Event` 只带每轮结束后的 Msg 快照 ，
+     * 要自己解析`EventType.REASONING` + 内容块再拼字符串，正是你之前那段`flatMap` 的写法。AgentScope 2.0.1 提供了新的事件流 API`streamEvents` ，
+     * 直接推细粒度的增量事件，不需要再解 Msg。
+     * */
+    /*public Flux<String> chatByStreamOld(String modelType, String message) {
+        HarnessAgent agent = createAgent(modelType);
+        return agent.stream(Msg.builder().textContent(message).build())
+                .flatMap(event -> {
+                    Msg msg = event.getMessage();
+                    switch (event.getType()) {
+                        case REASONING -> {
+                            List<TextBlock> textBlocks = msg.getContentBlocks(TextBlock.class);
+                            String content = Optional.ofNullable(textBlocks)
+                                    .stream()
+                                    .filter(v -> !v.isEmpty())
+                                    .flatMap(List::stream)
+                                    .map(TextBlock::getText)
+                                    .collect(Collectors.joining());
+                            if(StringUtils.hasText(content)) {
+                                return Flux.just(content);
+                            }
+                        }
+                    }
+                    return Flux.just("");
+                });
+    }*/
+    public Flux<String> chatByStream(String modelType, String message, String userId, String sessionId) {
+        HarnessAgent agent = createAgent(modelType, userId, sessionId, message);
+        return agent.streamEvents(Msg.builder().textContent(message).build())
+                .ofType(TextBlockDeltaEvent.class)
+                .map(TextBlockDeltaEvent::getDelta)
+                .filter(StringUtils::hasText);
+    }
+}

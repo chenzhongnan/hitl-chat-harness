@@ -1,0 +1,60 @@
+spring:
+  application:
+    name: hitl-chat-harness
+  mvc:
+    async:
+      # /api/chat 的 SSE 流式回答可能持续较长时间，避免容器默认约 30s 超时
+      request-timeout: ${SPRING_MVC_ASYNC_REQUEST_TIMEOUT:600000}
+  # MCP 配置持久化使用 MySQL；首次启动前请先执行 docs/mcp-mysql.sql 建库建表
+  datasource:
+    url: "${SPRING_DATASOURCE_URL:jdbc:mysql://localhost:3306/hitl_chat?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true}"
+    username: "${SPRING_DATASOURCE_USERNAME:root}"
+    password: "${SPRING_DATASOURCE_PASSWORD:root}"
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+server:
+  # 与原项目 8081 错开，便于两个项目同时启动对比
+  port: ${SQ_SERVER_PORT:8082}
+
+chat:
+  workspace: ${CHAT_WORKSPACE:workspace}
+  # 危险工具（逗号分隔），调用前需用户在前端确认；按实际工具名调整
+  dangerous-tools: ${CHAT_DANGEROUS_TOOLS:get_random_number}
+
+# HarnessAgent 运行时配置
+harness:
+  # Agent 标识，用于工作区 agents/{agentId}/ 下的会话与任务目录
+  agent-id: ${HARNESS_AGENT_ID:hitl-chat}
+  # 会话压缩：消息数达到阈值后保留最近若干条，其余交给模型汇总
+  compaction:
+    trigger-messages: ${HARNESS_COMPACTION_TRIGGER_MESSAGES:50}
+    keep-messages: ${HARNESS_COMPACTION_KEEP_MESSAGES:10}
+  # 长期记忆保留天数（按天归档的 memory 文件）
+  memory:
+    retention-days: ${HARNESS_MEMORY_RETENTION_DAYS:30}
+
+local-system:
+  # 代码内置工具（LocalSystemTools）对接的本地系统接口地址
+  base-url: ${LOCAL_SYSTEM_BASE_URL:http://127.0.0.1:9090}
+
+kb:
+  # 远程企业知识库 Agent 地址；知识库模式直接透传其 SSE，不经过本地模型
+  base-url: ${KB_BASE_URL:http://10.2.75.53:8090}
+  # 单次流式请求超时时间（流式回答可能较长）
+  request-timeout: ${KB_REQUEST_TIMEOUT:10m}
+
+truck-wide:
+  # 宽表查询完整接口地址（直接作为请求 URL，不再拼接路径）
+  base-url: ${TRUCK_WIDE_BASE_URL:http://qs.zqqk.com:8089/api/qs/truckWide/query}
+  # 鉴权 token 统一从 auth_config 表“一线通”类别动态获取，不再使用配置文件
+  # 明细清单送入模型的最大行数
+  max-list-rows: 10
+  # 统计分组送入模型的最大行数（办事处等分组需完整列出，故放宽到 100）
+  max-group-rows: 100
+
+
+logging:
+  level:
+    root: INFO
+    io.agentscope.extensions.model: DEBUG
+    cn.czn.agentscope.example.hitlchat: DEBUG
