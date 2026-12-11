@@ -362,15 +362,15 @@ description: 查询车辆台账的数量、分布、排名、清单、单台车�
 | 数量 / 汇总 | `truck_wide_stats` | `groupBy` 可选；不传返回总量 |
 | 分组 / 趋势 | `truck_wide_stats` | `groupBy=bsc_name` 或 `real_sale_month` |
 | 明细清单 | `truck_wide_search` | `pageSize`、`bscName` |
-| 单台车完整信息 | `query_truck_by_cjh`（本地 API） | `cjh`：8 位车架号或 17 位 VIN，优先 |
-| 单车台账状态 / 时间轴 | `truck_wide_get` | `vin` / `cjh` / `orderCode` / `truckId` |
+| 单台车任意信息（含时间节点/生命周期） | `query_truck_by_cjh`（本地 API） | `cjh`：8 位车架号或 17 位 VIN，优先 |
+| 订单号 / 销售单号 / 车辆ID、台账筛选 | `truck_wide_get` | `vin` / `cjh` / `orderCode` / `truckId` |
 
 ## 执行步骤
 1. 抽取时间、组织、车型、口径；相对时间换算成 `dateStart` / `dateEnd`。
 2. 未指定时间轴时默认 `order_create` 最近一年；实销/开票/出库/入库必须显式传 `dateField`。
 3. 数量类先 `truck_wide_stats` 求总量，再按需分组下钻。
 4. 办事处名称使用 `groupBy=bsc_name` 返回的完整原始值。
-5. 单台车完整信息优先 `query_truck_by_cjh`；台账状态/时间轴用 `truck_wide_get`；本地 API 空结果时再用 `truck_wide_get` 复核一次，不默认双查。
+5. 单台车给 8 位车架号或 17 位 VIN 时，无论问完整信息、时间节点还是生命周期，都优先 `query_truck_by_cjh`；订单号/销售单号/车辆ID 或台账筛选才用 `truck_wide_get`；本地 API 空结果时再用 `truck_wide_get` 复核一次，不默认双查。
 6. 0 结果：使用工具返回的候选名称复核；仍无结果再如实说明。
 
 ## 异常处理

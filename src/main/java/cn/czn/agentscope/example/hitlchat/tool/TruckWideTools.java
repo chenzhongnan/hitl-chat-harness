@@ -36,15 +36,17 @@ public class TruckWideTools {
     // ==================== 工具一：单车详情 ====================
 
     @Tool(name = "truck_wide_get",
-            description = "查询单台车辆的完整档案。用户提供 车辆ID/VIN/车架号/销售单号/订单号 任一精确标识时调用；"
+            description = "查询单台车的宽表台账记录。用户提供车辆ID、销售单号或订单号时调用；"
+                    + "单台车完整信息、车辆档案、时间节点、生命周期等需求，优先调用 query_truck_by_cjh，不要用本工具。"
+                    + "本工具仅在 query_truck_by_cjh 返回空结果/失败后复核，或用户明确要求宽表台账字段时使用。"
                     + "标识判断：纯数字→truckId；8 位字母数字→车架号 cjh（如 SP839759）；17 位字母数字→VIN vin（如 LZZ1BAGB5SP839759）；"
                     + "12 位字母数字→订单号 orderCode（如 QZZQ25010180）；销售单号→salesBillCode；仍不确定时向用户确认类型，不要猜。"
-                    + "车架号、VIN 传原话即可（服务端自动去空格转大写）。返回车辆基本信息、各状态与关键时间轴。"
+                    + "车架号、VIN 传原话即可（服务端自动去空格转大写）。"
                     + "查不到时返回 404，如实告知用户即可，不要编造车辆信息。")
     public String truckWideGet(
             @ToolParam(name = "truckId", required = false, description = "车辆ID") Long truckId,
             @ToolParam(name = "vin", required = false, description = "VIN 码") String vin,
-            @ToolParam(name = "cjh", required = false, description = "车架号") String cjh,
+            @ToolParam(name = "cjh", required = false, description = "8 位内部车架号（如 SP839759）或 17 位 VIN") String cjh,
             @ToolParam(name = "salesBillCode", required = false, description = "销售单号") String salesBillCode,
             @ToolParam(name = "orderCode", required = false, description = "订单号") String orderCode,
             @ToolParam(name = "orderSequence", required = false, description = "订单序号（orderCode 定位一台车时必传）") Long orderSequence) {

@@ -10,10 +10,10 @@
 
 ## 工具使用
 
-- 单台车完整信息 / 车辆档案 / 车辆详情（用户提供 8 位车架号或 17 位 VIN）→ 优先本地 API `query_truck_by_cjh`。
-- 查询台账状态、审批/出库/入库节点、关键时间轴，或用户提供订单号、销售单号、车辆ID → `truck_wide_get`。
-- `query_truck_by_cjh` 的 `cjh` 同时接受 8 位内部车架号和 17 位 VIN；不能用于订单号、销售单号、车辆ID。
-- 本地 API 返回空列表时，可用 `truck_wide_get` 复核一次；仅在空结果或用户明确要求交叉核实时才调用第二个工具，不要默认同时调用。
+- 单台车查询只要用户提供 8 位内部车架号或 17 位 VIN，无论问完整信息、车辆档案、详情、时间节点、全生命周期还是状态轨迹，都优先本地 API `query_truck_by_cjh`，把车架号原文传给 `cjh`。
+- `truck_wide_get` 只用于：用户提供订单号、销售单号、车辆ID；按台账条件筛选；本地 API 返回空或失败后的复核；用户明确要求宽表台账字段。
+- `query_truck_by_cjh` 不能用于订单号、销售单号、车辆ID。
+- 本地 API 空结果才用 `truck_wide_get` 复核一次；不要因为出现“时间节点/时间轴”就改走 `truck_wide_get`，也不要默认同时调用。
 - 要清单、列表、翻页看明细 → `truck_wide_search`
 - 问数量、金额汇总、分布、排名、趋势 → `truck_wide_stats`（数量类首选；不传 `groupBy` 即查总量）
 - 拿不准时先用 `truck_wide_stats` 求总量，用户要看清单再用 `truck_wide_search`。

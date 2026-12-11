@@ -9,17 +9,17 @@ description: 车辆宽表台账查询技能。需要查询真实台账数字时�
 
 - 数量、金额、分布、排名、趋势类问题 → `truck_wide_stats`
 - 车辆列表、翻页、明细 → `truck_wide_search`
-- 单台车完整信息 / 车辆档案 / 车辆详情（8 位车架号或 17 位 VIN）→ 优先 `query_truck_by_cjh`
-- 台账状态、审批/出库/入库节点、关键时间轴 → `truck_wide_get`
-- 订单号、销售单号、车辆ID，或本地 API 空结果复核 → `truck_wide_get`
+- 单台车任意信息（完整信息/车辆档案/详情/时间节点/全生命周期/状态轨迹），且给 8 位车架号或 17 位 VIN → 优先 `query_truck_by_cjh`
+- 订单号、销售单号、车辆ID，或按台账条件筛选 → `truck_wide_get`
+- 本地 API 空结果复核 → `truck_wide_get`
 
 ## 执行步骤
 
 1. 抽取用户条件，保留原话（如「柴油」「6X4」「国六」「豪沃」），不要自行改写。
 2. 识别单车标识：纯数字 → `truckId`；8 位字母数字 → 车架号 `cjh`；17 位字母数字 → VIN `vin`；12 位字母数字 → 订单号 `orderCode`；不确定时向用户确认。
-   - 用户要“完整信息”且给 8 位车架号或 17 位 VIN → 先调 `query_truck_by_cjh`（两者都直接传给 `cjh`）。
-   - 用户要台账状态/时间轴，或给订单号/销售单号/车辆ID → 调 `truck_wide_get`。
-   - 本地 API 返回空列表 → 再用 `truck_wide_get` 复核一次；不要默认同时调用两个工具。
+   - 用户提供 8 位车架号或 17 位 VIN → 无论问完整信息、时间节点、生命周期还是状态，都先调 `query_truck_by_cjh`（原文传给 `cjh`）。
+   - 用户提供订单号、销售单号、车辆ID，或要求按台账条件筛选 → 调 `truck_wide_get`。
+   - 本地 API 返回空列表 → 再用 `truck_wide_get` 复核一次；不要因为出现“时间节点”改走 `truck_wide_get`，也不要默认同时调用两个工具。
 3. 识别时间口径：
    - 未指定 → 默认订车时间最近一年
    - 实销 → `real_sale`；开票 → `invoice`；济南出库 → `jinan_out`；经销商入库 → `dealer_in`
