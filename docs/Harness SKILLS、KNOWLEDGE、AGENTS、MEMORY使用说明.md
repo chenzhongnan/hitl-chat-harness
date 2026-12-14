@@ -221,7 +221,7 @@ MEMORY 只代表“过去发生过”，不能覆盖当前工具返回、代码�
 | 项 | 模型参数 | 取值 | 说明 |
 | --- | --- | --- | --- |
 | 办事处 | `bscName` | 完整全称，如“长春办事处” | 精确匹配 |
-| 时间轴 | `dateField` | `order_create` / `real_sale` / `invoice` ... | 默认 `order_create` |
+| 时间轴 | `dateField` | `order_create`（订单提报/下单）/ `book_date`（订车）/ `real_sale` / `invoice` ... | 默认 `order_create`（订单提报/下单） |
 
 ## 4. 示例
 ```json
@@ -229,7 +229,8 @@ MEMORY 只代表“过去发生过”，不能覆盖当前工具返回、代码�
 ```
 
 ## 5. 边界与限制
-- 未指定时间：默认订车时间最近一年。
+- 未指定时间：默认订单提报/下单（`order_create`）最近一年；问订车时间必须显式传 `book_date`。
+- 订车与订单提报是不同操作、不同时间节点：`book_date` 订车时间、`book` 订车标记、`cancel_book_date` 取消订车时间；`order_create` 订单提报/下单操作、`order_create_date` 订单提报时间。两者不得互相替代。
 - 单次时间跨度不超过 3 年。
 - 明细送入模型最多 10 行；分组最多 100 组。
 ```
@@ -367,7 +368,8 @@ description: 查询车辆台账的数量、分布、排名、清单、单台车�
 
 ## 执行步骤
 1. 抽取时间、组织、车型、口径；相对时间换算成 `dateStart` / `dateEnd`。
-2. 未指定时间轴时默认 `order_create` 最近一年；实销/开票/出库/入库必须显式传 `dateField`。
+2. 未指定时间轴时默认 `order_create`（订单提报/下单）最近一年；问订车时间必须显式传 `book_date`，实销/开票/出库/入库必须显式传对应 `dateField`。
+   订车与订单提报是两个不同操作：`book_date` 订车时间（`book` 订车标记、`cancel_book_date` 取消订车时间），`order_create` / `order_create_date` 订单提报/下单，严禁互相替代。
 3. 数量类先 `truck_wide_stats` 求总量，再按需分组下钻。
 4. 办事处名称使用 `groupBy=bsc_name` 返回的完整原始值。
 5. 单台车给 8 位车架号或 17 位 VIN 时，无论问完整信息、时间节点还是生命周期，都优先 `query_truck_by_cjh`；订单号/销售单号/车辆ID 或台账筛选才用 `truck_wide_get`；本地 API 空结果时再用 `truck_wide_get` 复核一次，不默认双查。
@@ -415,6 +417,8 @@ MEMORY 保存“跨会话仍然有效”的信息：用户偏好、已确认事�
 | 按日流水 | `workspace/{userId}/memory/YYYY-MM-DD.md` | 当天发生的事实、调用、结论 |
 
 读取顺序：先读 `workspace/{userId}/MEMORY.md`，读不到才回退根级 `workspace/MEMORY.md`。
+
+> MEMORY 与会话压缩是两套机制：会话压缩在消息数达到 `harness.compaction.trigger-messages`（当前 30）时触发，保留最近 `keep-messages`（当前 10）条，其余由模型生成中文六段摘要写入 `agent_state.json` 的 `context`；压缩前会 `flush` 记忆到 `memory/` 与 `MEMORY.md`。摘要只服务于当前会话续接，不能替代长期记忆；`harness.memory.retention-days`（当前 30 天）控制按日记忆文件的保留期限。
 
 ### 5.2 使用要求与规则
 
@@ -600,3 +604,5 @@ description: {用途 + 触发条件}
 | MEMORY | `workspace/MEMORY.md`（根级模板）、`workspace/{userId}/MEMORY.md`（用户级） |
 
 2026-12-11 已按审查结果完成一轮整改：统一模型侧参数为 `groupBy`，修正办事处候选复核规则、Token 类别说明、只读工具危险标记、明细/分组上限说明，并清理了 MEMORY 中的推测性内容。单车标识规则已写入 `KNOWLEDGE.md`：企业内部车架号为 8 位字母数字（如 `SP839759`），VIN 为 17 位（如 `LZZ1BAGB5SP839759`），订单号为 12 位（如 `QZZQ25010180`）。
+
+2026-12-14 同步当前口径：`dateField` 默认 `order_create`（订单提报/下单），`book_date` 仅表示订车时间，`book` 为订车标记，`cancel_book_date` 为取消订车时间，`order_create_date` 为订单提报时间，订车与订单提报严禁混用；补充“上月同期 = 上月 1 日至上月同一天”的换算规则、数量统计表「合计」行规则、对比优先表格规则；会话压缩摘要已改为中文六段模板（用户目标 / 关键数据与结论 / 已完成 / 进行中与待办 / 约束与偏好 / 参考信息）。

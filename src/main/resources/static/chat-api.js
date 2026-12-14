@@ -136,7 +136,7 @@ async function openConversation(id) {
     const items = await fetchSessionHistory(id);
     for (const item of items) {
         const user = item.role === 'user' || item.role === '你';
-        mdSet(message(user ? '你' : '助手', user ? 'user' : 'assistant'), item.text);
+        mdSet(message(user ? '你' : '助手', user ? 'user' : 'assistant'), user ? item.text : sanitizeTimelineAnswer(item.text));
     }
     if (!items.length) {
         $('messages').appendChild(emptyState());
@@ -1354,9 +1354,69 @@ function mdTable(header, aligns, rows) {
         }
         tbody.appendChild(tr);
     }
+    const totalRow = mdTotalRow(header, aligns, rows);
+    if (totalRow) tbody.appendChild(totalRow);
     table.appendChild(tbody);
     wrap.appendChild(table);
     return wrap;
+}
+
+/* 数量列识别：只对这些列做合计，百分比/占比/均价等非数量列不合计 */
+const MD_QUANTITY_HEADER_RE = /数量|台数|订单数|销量|台/;
+const MD_RATIO_HEADER_RE = /占比|百分比|比例|增长|环比|同比|均价|单价|价格|金额|率/;
+
+/**
+ * 数量统计表末尾补一行「合计」：数量列求和，其它列写「—」。
+ * 表里已有合计/总计行，或没有数量列时返回 null。
+ */
+function mdTotalRow(header, aligns, rows) {
+    if (!rows || rows.length < 2) return null;
+    const hasTotal = rows.some(row => /^(合计|总计)$/.test(String(row[0] ?? '').replace(/\s/g, '')));
+    if (hasTotal) return null;
+    const quantityIndexes = header
+        .map((cell, index) => ({ text: String(cell ?? ''), index }))
+        .filter(item => item.index > 0
+            && MD_QUANTITY_HEADER_RE.test(item.text)
+            && !MD_RATIO_HEADER_RE.test(item.text))
+        .map(item => item.index);
+    if (!quantityIndexes.length) return null;
+
+    const totals = new Map();
+    for (const index of quantityIndexes) {
+        let sum = 0;
+        let seen = false;
+        for (const row of rows) {
+            const value = mdParseNumber(row[index]);
+            if (value === null) continue;
+            sum += value;
+            seen = true;
+        }
+        if (seen) totals.set(index, sum);
+    }
+    if (!totals.size) return null;
+
+    const tr = document.createElement('tr');
+    tr.className = 'md-total-row';
+    header.forEach((cell, index) => {
+        const td = document.createElement('td');
+        if (aligns[index]) td.style.textAlign = aligns[index];
+        if (index === 0) {
+            td.textContent = '合计';
+        } else if (totals.has(index)) {
+            td.textContent = String(totals.get(index));
+        } else {
+            td.textContent = '—';
+        }
+        tr.appendChild(td);
+    });
+    return tr;
+}
+
+function mdParseNumber(value) {
+    if (value === undefined || value === null) return null;
+    const text = String(value).replace(/[,，\s]/g, '').replace(/[台辆单个]/g, '');
+    if (!text || !/^-?\d+(\.\d+)?$/.test(text)) return null;
+    return Number(text);
 }
 
 function mdHeading(level, text) {
@@ -1411,9 +1471,111 @@ function mdTimelineDate(raw) {
     return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
 }
 
+/* 输出侧兜底：车辆时间节点回答只保留工具返回的原样内容，去掉时序推理、异常判断与闭环结论 */
+let lastUserQuestion = '';
+const ANALYSIS_REQUEST_RE = /分析|异常|原因|为什么|为啥|是否合理|合理|对比|解释|判断|是否正常|有没有问题/;
+const TIMELINE_ANALYSIS_WORDS = [
+    '异常', '失真', '倒挂', '矛盾', '不一致', '不合理', '疑似',
+    '隐含规则', '证据链', '闭环', '四元', '四者一致', '以业务实际为准',
+    '推断', '推测', '预计', '意味着', '说明该', '同时触发', '校验', '验证',
+    '早于', '晚于', '时序', '不可接受', '业务校验', '时间戳异常',
+    '未发生', '未录入', '均为空', '无对应环节', '无记录', '为空',
+    '全链路', '可信', '非空', '权威'
+];
+const VEHICLE_ANSWER_RE = /车架号|VIN|vin|车架|车辆|台账|invoiceDate|realSaleDate|bookDate|buyoutDate|jiNanOutDate|dealerInDate|is_book|flag_real_sale|truck_status_name/;
+const VEHICLE_QUESTION_RE = /车架号|VIN|vin|车架|车辆|整车|时间节点|时间轴|生命周期|状态轨迹|台账|订车|实销|开票|出库|入库|买断|排产|下线|上线/;
+const TIMELINE_ONLY_QUESTION_RE = /时间节点|时间轴|生命周期|状态轨迹|节点信息/;
+
+function isVehicleQuestion(text) {
+    return VEHICLE_QUESTION_RE.test(text || '');
+}
+const TIMELINE_NOISE_PAREN_RE = /[（(][^（）()]*(?:早于|晚于|同时|属|异常|失真|倒挂|规则|意味着|因此|所以|说明)[^（）()]*[）)]/g;
+const TIMELINE_STATUS_EVIDENCE_RE = /^\s*(?:[-*+]\s+)?[A-Za-z_][\w.]*\s*=\s*\S+(?:\s*→.*)?$/;
+
+/* 去掉时间轴行中括号内的原因说明与结论，只保留日期、节点名与工具返回值 */
+function stripTimelineNoise(line) {
+    return line
+        .replace(TIMELINE_NOISE_PAREN_RE, '')
+        .replace(/[，,、；;][^，,、；;。]*(?:早于|晚于|异常|失真|倒挂|属|同时触发)[^。]*$/, '')
+        .replace(/[，,]\s*(?:属|说明|意味着|因此|所以)[^。；;]*$/, '')
+        .replace(/\s{2,}/g, ' ')
+        .trimEnd();
+}
+
+function sanitizeTimelineAnswer(text, allowAnalysis = false, timelineOnly = false) {
+    const raw = text || '';
+    if (!raw || allowAnalysis) return raw;
+    // 仅在车辆时间节点类回答上生效，避免误删普通回答
+    const timelineCount = raw.split('\n').filter(line => MD_TIMELINE_RE.test(line)).length;
+    const nodeHits = (raw.match(/订车|实销|开票|出库|入库|买断|排产|下线|上线/g) || []).length;
+    if (timelineCount < 2 && !VEHICLE_ANSWER_RE.test(raw) && nodeHits < 3) return raw;
+
+    // 用户问的是时间节点时，只保留时间轴本身：前言、总结、异常提示、空节点清单一律不展示
+    if (timelineOnly) {
+        const timelineLines = raw.split('\n')
+            .filter(line => MD_TIMELINE_RE.test(line))
+            .map(line => stripTimelineNoise(line).trimEnd());
+        if (timelineLines.length >= 2) return timelineLines.join('\n');
+    }
+
+    const blocks = [];
+    let current = [];
+    const flush = () => {
+        if (current.length) blocks.push(current);
+        current = [];
+    };
+    for (const line of raw.split('\n')) {
+        if (line.trim()) {
+            current.push(line);
+        } else {
+            flush();
+            blocks.push([]);
+        }
+    }
+    flush();
+
+    const kept = [];
+    // 紧跟在被删除的分析段落之后的 “字段 = 值 → 状态” 证据清单一并删除
+    let dropStatusList = false;
+    for (const block of blocks) {
+        if (!block.length) {
+            kept.push('');
+            continue;
+        }
+        const blockText = block.join('\n');
+        if (block.some(line => MD_TIMELINE_RE.test(line))) {
+            kept.push(block.map(stripTimelineNoise).join('\n'));
+            dropStatusList = false;
+            continue;
+        }
+        // 非时间轴段落：含推理或异常判断（且不是表格）时整段删除
+        if (!blockText.includes('|') && TIMELINE_ANALYSIS_WORDS.some(word => blockText.includes(word))) {
+            dropStatusList = true;
+            continue;
+        }
+        if (dropStatusList && block.every(line => TIMELINE_STATUS_EVIDENCE_RE.test(line))) {
+            continue;
+        }
+        dropStatusList = false;
+        kept.push(blockText);
+    }
+    return kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/* 流结束后的兜底：即使没有收到最终 TEXT，也会清理已流式输出的分析内容 */
+function applyAnswerGuard(target) {
+    const raw = MD_RAW.get(target) || '';
+    if (!raw.trim()) return;
+    const allowAnalysis = !isVehicleQuestion(lastUserQuestion) || ANALYSIS_REQUEST_RE.test(lastUserQuestion);
+    const timelineOnly = TIMELINE_ONLY_QUESTION_RE.test(lastUserQuestion);
+    const cleaned = sanitizeTimelineAnswer(raw, allowAnalysis, timelineOnly);
+    if (cleaned !== raw && cleaned.trim()) mdSet(target, cleaned);
+}
+
 function mdTimeline(lines) {
     const wrap = document.createElement('div');
     wrap.className = 'md-timeline';
+    const items = [];
     for (const line of lines) {
         const m = MD_TIMELINE_RE.exec(line);
         if (!m) continue;
@@ -1431,8 +1593,14 @@ function mdTimeline(lines) {
         mdInline(text, m[3]);
         body.append(date, text);
         item.append(dot, body);
-        wrap.appendChild(item);
+        items.push(item);
     }
+    // 首尾节点使用不同颜色，便于快速定位起点与终点
+    items.forEach((item, index) => {
+        if (index === 0) item.classList.add('md-timeline-first');
+        if (index === items.length - 1) item.classList.add('md-timeline-last');
+        wrap.appendChild(item);
+    });
     return wrap;
 }
 
@@ -1828,6 +1996,7 @@ async function resolveConfirm(card, approved, pending) {
             })
         });
         await consumeStream(response, target, state);
+        applyAnswerGuard(target);
         if (!approved) {
             mdAppend(target, `${target.textContent ? '\n' : ''}[本次对话已终止]`);
         }
@@ -1857,7 +2026,9 @@ function handleEvent(event, target, state) {
             mdAppend(target, event.content ?? '');
         } else {
             // 中断时保留已流式输出的内容，不用最终文本覆盖
-            const content = event.content ?? '';
+            const content = sanitizeTimelineAnswer(event.content ?? '',
+                ANALYSIS_REQUEST_RE.test(lastUserQuestion),
+                TIMELINE_ONLY_QUESTION_RE.test(lastUserQuestion));
             if (!interruptRequested) {
                 if (content.trim()) mdSet(target, content);
             } else if (!target.textContent.trim() && content.trim()) {
@@ -1928,6 +2099,7 @@ async function consumeStream(response, target, state) {
 }
 
 async function send(text) {
+    lastUserQuestion = text;
     message('你', 'user').textContent = text;
     const target = message('助手', 'assistant');
     target.innerHTML = '<span class="cursor"></span>';
@@ -1949,6 +2121,7 @@ async function send(text) {
             body: JSON.stringify({ message: text, userId,sessionId, modelType: $('model-select').value })
         });
         await consumeStream(response, target, state);
+        applyAnswerGuard(target);
         // 等待确认时移除空的助手气泡，保留确认卡片
         if (state.awaitingConfirm && !target.textContent.trim()) {
             target.closest('.message')?.remove();

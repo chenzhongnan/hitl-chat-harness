@@ -27,7 +27,7 @@ harness:
   agent-id: ${HARNESS_AGENT_ID:hitl-chat}
   # 会话压缩：消息数达到阈值后保留最近若干条，其余交给模型汇总
   compaction:
-    trigger-messages: ${HARNESS_COMPACTION_TRIGGER_MESSAGES:50}
+    trigger-messages: ${HARNESS_COMPACTION_TRIGGER_MESSAGES:30}
     keep-messages: ${HARNESS_COMPACTION_KEEP_MESSAGES:10}
   # 长期记忆保留天数（按天归档的 memory 文件）
   memory:

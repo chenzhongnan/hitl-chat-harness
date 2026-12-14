@@ -79,6 +79,40 @@ public class AgentService {
     private static final String STATE_KEY = "agent_state";
 
     /**
+     * 会话压缩摘要提示词：Harness 默认模板为英文，这里改为中文结构化摘要，
+     * 确保压缩后仍保留任务目标、关键数据、结论、待办与约束。
+     * {messages} 由 Harness 替换为待压缩的对话内容。
+     */
+    private static final String COMPACTION_SUMMARY_PROMPT = """
+            你是会话上下文提取助手。请用简体中文读取下面的对话记录，提炼继续完成当前任务所必需的信息。
+            只输出摘要正文，不要输出客套话或对摘要本身的说明。
+
+            按以下结构输出，没有内容的项写“无”：
+
+            ## 用户目标
+            用户的核心诉求、已明确的筛选条件与口径（时间范围、车型、办事处等）。
+
+            ## 关键数据与结论
+            已查到的关键数字、分组结果、字段原值；注明数据来源工具与统计口径。数字必须与原文一致，不得改写或估算。
+
+            ## 已完成
+            已执行的查询、已确认的结论、已交付的内容。
+
+            ## 进行中与待办
+            尚未完成的步骤、待确认的问题、下一步该做什么。
+
+            ## 约束与偏好
+            用户明确要求的格式、规则与禁止项（如时间节点只原样转述、价格取车辆级字段等）。
+
+            ## 参考信息
+            相关文件路径、会话 ID、工具名等可定位信息。
+
+            <messages>
+            {messages}
+            </messages>
+            """;
+
+    /**
      * MCP 工具在框架内默认非只读，每次调用都会返回 ASK；危险工具确认由
      * {@link ToolConfirmationHook} 按前端勾选的清单处理，因此这里关闭框架侧的权限弹窗。
      */
@@ -177,6 +211,7 @@ public class AgentService {
                         .triggerMessages(compactionTriggerMessages)
                         .keepMessages(compactionKeepMessages)
                         .flushBeforeCompact(true)
+                        .summaryPrompt(COMPACTION_SUMMARY_PROMPT)
                         .model(model)
                         .build())
                 // 子代理：只允许车辆台账只读查询工具，避免子代理绕过危险工具确认

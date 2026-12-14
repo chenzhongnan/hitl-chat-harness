@@ -1,5 +1,8 @@
 package cn.czn.agentscope.example.hitlchat.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import lombok.extern.slf4j.Slf4j;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.state.JsonFileAgentStateStore;
@@ -169,15 +172,57 @@ public class WorkspaceSessionStore {
      * @return 会话记忆是否存在并被删除
      */
     public boolean deleteSession(String agentName, String userId, String sessionId) {
+        String sid = safeSegment(sessionId);
+        boolean removed = false;
+
         Path sessionDir = sessionFile(agentName, userId, sessionId).getParent();
-        if (!Files.isDirectory(sessionDir)) {
-            return false;
+        if (Files.isDirectory(sessionDir)) {
+            removed = deleteRecursively(sessionDir);
+            if (removed) {
+                Path userDir = sessionDir.getParent();
+                deleteIfEmpty(userDir);
+                deleteIfEmpty(userDir.getParent());
+            }
         }
-        deleteRecursively(sessionDir);
-        Path userDir = sessionDir.getParent();
-        deleteIfEmpty(userDir);
-        deleteIfEmpty(userDir.getParent());
-        return true;
+
+        // Harness 记忆：workspace/{userId}/agents/{agentName}/sessions/{sessionId}.jsonl
+        Path memorySessions = memorySessionsDir(agentName, userId);
+        removed |= deleteIfExists(memorySessions.resolve(sid + ".jsonl"));
+        removed |= deleteIfExists(memorySessions.resolve(sid + ".log.jsonl"));
+        removeSessionIndexEntry(memorySessions.resolve("sessions.json"), sid);
+
+        // Harness 会话事件：workspace/{userId}/default/{agentName}/{sessionId}
+        Path stateDir = stateSessionDir(agentName, userId, sessionId);
+        if (Files.isDirectory(stateDir)) {
+            removed |= deleteRecursively(stateDir);
+        }
+        return removed;
+    }
+
+    /**
+     * Harness 记忆会话目录：workspace/{userId}/agents/{agentName}/sessions
+     */
+    private Path memorySessionsDir(String agentName, String userId) {
+        return root.resolve(safeSegment(userId))
+                .resolve("agents")
+                .resolve(safeSegment(agentName))
+                .resolve("sessions");
+    }
+
+    /**
+     * Harness 会话事件根目录：workspace/{userId}/default/{agentName}
+     */
+    private Path stateSessionsDir(String agentName, String userId) {
+        return root.resolve(safeSegment(userId))
+                .resolve("default")
+                .resolve(safeSegment(agentName));
+    }
+
+    /**
+     * Harness 会话事件目录：workspace/{userId}/default/{agentName}/{sessionId}
+     */
+    private Path stateSessionDir(String agentName, String userId, String sessionId) {
+        return stateSessionsDir(agentName, userId).resolve(safeSegment(sessionId));
     }
 
     /**
@@ -186,22 +231,102 @@ public class WorkspaceSessionStore {
      * @return 删除的会话数量
      */
     public int clearUserSessions(String agentName, String userId) {
+        int deleted = 0;
         Path userDir = root.resolve(safeSegment(agentName)).resolve(safeSegment(userId));
-        if (!Files.isDirectory(userDir)) {
+        if (Files.isDirectory(userDir)) {
+            try (Stream<Path> children = Files.list(userDir)) {
+                for (Path child : (Iterable<Path>) children.filter(Files::isDirectory)::iterator) {
+                    deleteRecursively(child);
+                    deleted++;
+                }
+            } catch (IOException e) {
+                log.warn("清理会话记忆失败：{}", userDir, e);
+            }
+            deleteIfEmpty(userDir);
+        }
+
+        // Harness 记忆文件（保留索引文件，清空其内容）
+        Path memorySessions = memorySessionsDir(agentName, userId);
+        deleted += deleteChildren(memorySessions, Set.of("sessions.json"));
+        clearSessionIndex(memorySessions.resolve("sessions.json"));
+
+        // Harness 会话事件目录
+        deleted += deleteChildren(stateSessionsDir(agentName, userId), Set.of());
+        return deleted;
+    }
+
+    /**
+     * 删除目录下除保留文件外的所有子项，返回删除数量。
+     */
+    private static int deleteChildren(Path dir, Set<String> keep) {
+        if (!Files.isDirectory(dir)) {
             return 0;
         }
         int deleted = 0;
-        try (Stream<Path> children = Files.list(userDir)) {
-            for (Path child : (Iterable<Path>) children.filter(Files::isDirectory)::iterator) {
-                deleteRecursively(child);
+        try (Stream<Path> children = Files.list(dir)) {
+            for (Path child : (Iterable<Path>) children::iterator) {
+                if (keep.contains(child.getFileName().toString())) {
+                    continue;
+                }
+                if (Files.isDirectory(child)) {
+                    deleteRecursively(child);
+                } else {
+                    deleteIfExists(child);
+                }
                 deleted++;
             }
         } catch (IOException e) {
-            log.warn("清理会话记忆失败：{}", userDir, e);
-            return deleted;
+            log.warn("删除目录内容失败：{}", dir, e);
         }
-        deleteIfEmpty(userDir);
         return deleted;
+    }
+
+    private static boolean deleteIfExists(Path path) {
+        try {
+            return Files.deleteIfExists(path);
+        } catch (IOException e) {
+            log.warn("删除失败：{}", path, e);
+            return false;
+        }
+    }
+
+    /**
+     * 从 Harness 记忆索引中移除指定会话，避免已删除会话仍被记忆模块引用。
+     */
+    private static void removeSessionIndexEntry(Path indexFile, String sessionId) {
+        if (!Files.isRegularFile(indexFile)) {
+            return;
+        }
+        ObjectMapper mapper = new ObjectMapper();
+        try {
+            JsonNode tree = mapper.readTree(indexFile.toFile());
+            if (tree instanceof ObjectNode rootNode
+                    && rootNode.get("sessions") instanceof ObjectNode sessions
+                    && sessions.remove(sessionId) != null) {
+                mapper.writerWithDefaultPrettyPrinter().writeValue(indexFile.toFile(), rootNode);
+            }
+        } catch (IOException e) {
+            log.warn("更新会话记忆索引失败：{}", indexFile, e);
+        }
+    }
+
+    /**
+     * 清空 Harness 记忆索引中的会话列表。
+     */
+    private static void clearSessionIndex(Path indexFile) {
+        if (!Files.isRegularFile(indexFile)) {
+            return;
+        }
+        ObjectMapper mapper = new ObjectMapper();
+        try {
+            JsonNode tree = mapper.readTree(indexFile.toFile());
+            if (tree instanceof ObjectNode rootNode) {
+                rootNode.set("sessions", mapper.createObjectNode());
+                mapper.writerWithDefaultPrettyPrinter().writeValue(indexFile.toFile(), rootNode);
+            }
+        } catch (IOException e) {
+            log.warn("清空会话记忆索引失败：{}", indexFile, e);
+        }
     }
 
     /**
@@ -262,19 +387,21 @@ public class WorkspaceSessionStore {
         }
     }
 
-    private static void deleteRecursively(Path dir) {
+    private static boolean deleteRecursively(Path dir) {
         try (Stream<Path> paths = Files.walk(dir)) {
-            paths.sorted(Comparator.reverseOrder()).forEach(WorkspaceSessionStore::deleteQuietly);
+            List<Path> ordered = paths.sorted(Comparator.reverseOrder()).toList();
+            for (Path path : ordered) {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException e) {
+                    log.warn("删除失败：{}", path, e);
+                    return false;
+                }
+            }
+            return !Files.exists(dir);
         } catch (IOException e) {
             log.warn("删除目录失败：{}", dir, e);
-        }
-    }
-
-    private static void deleteQuietly(Path path) {
-        try {
-            Files.deleteIfExists(path);
-        } catch (IOException e) {
-            log.warn("删除失败：{}", path, e);
+            return false;
         }
     }
 
@@ -282,12 +409,32 @@ public class WorkspaceSessionStore {
         if (dir == null || !Files.isDirectory(dir)) {
             return;
         }
-        try (Stream<Path> children = Files.list(dir)) {
-            if (children.findAny().isEmpty()) {
-                Files.deleteIfExists(dir);
+        // Windows 删除后目录项可能短暂处于 delete-pending 状态，稍后重试即可
+        for (int attempt = 0; attempt < 3; attempt++) {
+            boolean empty;
+            try (Stream<Path> children = Files.list(dir)) {
+                empty = children.findAny().isEmpty();
+            } catch (IOException e) {
+                return;
             }
-        } catch (IOException ignored) {
-            // 目录非空或被占用时保留
+            if (!empty) {
+                return;
+            }
+            try {
+                Files.deleteIfExists(dir);
+                return;
+            } catch (IOException e) {
+                if (attempt == 2) {
+                    log.warn("删除空目录失败：{}", dir, e);
+                    return;
+                }
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
         }
     }
 

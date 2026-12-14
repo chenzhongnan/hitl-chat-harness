@@ -17,21 +17,26 @@
 > 用户提供订单号、销售单号、车辆ID，或要求按台账条件筛选：调 `truck_wide_get`。
 > 只有本地 API 返回空列表或用户明确要求交叉核实时，才再调 `truck_wide_get`；不要因为出现“时间节点”改走 `truck_wide_get`，也不要默认同时调用两个工具。
 
+> `query_truck_by_cjh` 返回结构中，车辆对象自身的 `price` 才是本车价格；`orders.price`、`orders.chassisPrice`、`orders.selectPrice` 等属于订单级金额（一个订单可能含多台车，如 4 台合计 606880）。展示本车价格时只能取 `price`，不得把订单合计当成本车价格；用户明确问订单金额时才展示订单级金额并注明“订单合计”。
+
 > 模型侧参数统一使用工具 schema 的驼峰命名（如 `groupBy`、`dateStart`、`dateEnd`、`pageSize`）；`group_by` 等下划线名称是上游请求体字段，调用工具时不要使用。
 
 ### 1.2 时间轴字段 `dateField`
 
-- `order_create`：订车时间（默认时间轴）
+- `book_date`：订车时间
+- `cancel_book_date`：取消订车时间
+- `book`：订车标记（仅表示是否订车，不是时间字段）
+- `order_create`：订单提报 / 下单操作
+- `order_create_date`：订单提报时间 / 下单时间
 - `order_approve`：审批时间
 - `jinan_out`：济南出库时间
 - `dealer_in`：经销商入库时间
 - `real_sale`：实销时间
 - `invoice`：开票时间
-- `book`：订车标记
 - `buyout`：买断
 - `settlement`：结算
 
-规则：用户未指定时间轴时默认按订车时间查最近一年；问到开票 / 实销 / 出库 / 入库时，必须显式传对应 `dateField`；单次查询时间跨度最长 3 年。
+规则：订车与订单提报是不同操作——订车时间用 `book_date`，订单提报/下单时间用 `order_create_date`，`order_create` 是订单提报/下单口径，`book` 只是订车标记；两者严禁混用。用户未指定时间轴时服务端默认用 `order_create`（订单提报/下单）查最近一年，问订车时间需显式传 `book_date`；问到开票 / 实销 / 出库 / 入库时，必须显式传对应 `dateField`；单次查询时间跨度最长 3 年。
 
 ### 1.3 常用筛选维度
 

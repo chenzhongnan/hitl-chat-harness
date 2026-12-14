@@ -15,6 +15,7 @@ import org.springframework.boot.ApplicationRunner;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -25,6 +26,8 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /**
@@ -75,6 +78,37 @@ public class McpService implements ApplicationRunner {
      */
     private static final long RETRY_INTERVAL_MS = 1000L;
 
+    /**
+     * 巡检线程调度间隔：每个 MCP 的实际探测时间由各自状态控制
+     */
+    private static final long HEALTH_CHECK_TICK_MS = 10_000L;
+
+    /**
+     * 连接正常时的探测间隔
+     */
+    private static final long HEALTHY_PROBE_INTERVAL_MS = 60_000L;
+
+    /**
+     * 首次探测失败后的复核间隔：单次失败不重连，避免网络抖动造成反复断开
+     */
+    private static final long PROBE_CONFIRM_INTERVAL_MS = 15_000L;
+
+    /**
+     * 连续探测失败达到该次数才判定为断开
+     */
+    private static final int PROBE_FAILURE_THRESHOLD = 2;
+
+    /**
+     * 单次连通性探测超时时间
+     */
+    private static final long HEALTH_CHECK_TIMEOUT_SECONDS = 20L;
+
+    /**
+     * 重连失败后的退避时间：起始值 / 上限
+     */
+    private static final long RECONNECT_BACKOFF_START_MS = 60_000L;
+    private static final long RECONNECT_BACKOFF_MAX_MS = 600_000L;
+
     private final McpServerRepository mcpServerRepository;
 
     private final Toolkit toolkit;
@@ -85,6 +119,40 @@ public class McpService implements ApplicationRunner {
      * 已注册的 MCP 客户端名称，应用关闭时逐个释放
      */
     private final Set<String> registeredClients = ConcurrentHashMap.newKeySet();
+
+    /**
+     * 客户端名称 → 当前已连接的客户端实例，用于连接巡检
+     */
+    private final Map<String, McpClientWrapper> clients = new ConcurrentHashMap<>();
+
+    /**
+     * 客户端名称 → 期望保持连接的配置；注册失败时保留，供巡检自动重连
+     */
+    private final Map<String, McpServer> managedServers = new ConcurrentHashMap<>();
+
+    /**
+     * 客户端名称 → 巡检状态（连续失败次数、下次探测时间、重连退避）
+     */
+    private final Map<String, ConnState> connStates = new ConcurrentHashMap<>();
+
+    /**
+     * 巡检状态：只在巡检线程内读写
+     */
+    private static final class ConnState {
+        private int failures;
+        private long nextCheckAt;
+        private long backoffMs;
+        private boolean down;
+    }
+
+    /**
+     * 连接巡检线程：定期探测并在断开时重连
+     */
+    private final ScheduledExecutorService healthChecker = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "mcp-health-check");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     /**
      * Token 更新后的 MCP 重连任务串行执行，避免并发重连冲突
@@ -108,6 +176,8 @@ public class McpService implements ApplicationRunner {
             if (Boolean.FALSE.equals(server.getEnabled())) {
                 continue;
             }
+            // 先登记期望连接，注册失败时由巡检线程持续重试
+            managedServers.put(clientName(server), server);
             try {
                 register(server);
             } catch (Exception e) {
@@ -116,6 +186,8 @@ public class McpService implements ApplicationRunner {
             }
         }
         log.info("MCP 启动加载完成，共 {} 个配置", servers.size());
+        healthChecker.scheduleWithFixedDelay(this::checkConnections,
+                HEALTH_CHECK_TICK_MS, HEALTH_CHECK_TICK_MS, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -171,6 +243,7 @@ public class McpService implements ApplicationRunner {
             try {
                 unregister(server);
                 register(server);
+                managedServers.put(clientName(server), server);
                 log.info("类别[{}]的 Token 已更新，MCP [{}] 已重新连接", category, server.getName());
             } catch (Exception e) {
                 log.warn("类别[{}]的 Token 更新后重连 MCP [{}] 失败：{}",
@@ -195,9 +268,11 @@ public class McpService implements ApplicationRunner {
             throw new IllegalStateException("MCP 写入数据库后未获取到主键");
         }
         server.setId(id);
+        managedServers.put(clientName(server), server);
         try {
             register(server);
         } catch (RuntimeException e) {
+            managedServers.remove(clientName(server));
             mcpServerRepository.deleteById(id);
             throw new IllegalStateException("MCP 注册失败：" + errorMessage(e), e);
         }
@@ -225,13 +300,16 @@ public class McpService implements ApplicationRunner {
         if (wasRegistered) {
             unregister(existing);
         }
+        managedServers.remove(clientName(existing));
 
         boolean registeredNew = false;
         if (!Boolean.FALSE.equals(server.getEnabled())) {
+            managedServers.put(clientName(server), server);
             try {
                 register(server);
                 registeredNew = true;
             } catch (RuntimeException e) {
+                managedServers.remove(clientName(server));
                 restoreRegistration(existing, wasRegistered);
                 throw new IllegalStateException("MCP 更新失败：" + errorMessage(e), e);
             }
@@ -244,6 +322,7 @@ public class McpService implements ApplicationRunner {
         } catch (RuntimeException e) {
             if (registeredNew) {
                 unregister(server);
+                managedServers.remove(clientName(server));
             }
             restoreRegistration(existing, wasRegistered);
             throw e;
@@ -258,6 +337,7 @@ public class McpService implements ApplicationRunner {
         if (!wasRegistered) {
             return;
         }
+        managedServers.put(clientName(server), server);
         try {
             register(server);
         } catch (Exception e) {
@@ -272,6 +352,8 @@ public class McpService implements ApplicationRunner {
         McpServer server = mcpServerRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("MCP 不存在：" + id));
         unregister(server);
+        managedServers.remove(clientName(server));
+        connStates.remove(clientName(server));
         mcpServerRepository.deleteById(id);
         log.info("MCP [{}] 已删除", server.getName());
     }
@@ -279,7 +361,7 @@ public class McpService implements ApplicationRunner {
     /**
      * 按配置的重试次数连接 MCP；全部失败后抛出包含失败原因的异常。
      */
-    private void register(McpServer server) {
+    private synchronized void register(McpServer server) {
         int retries = server.getRetryCount() == null
                 ? DEFAULT_RETRY_COUNT : Math.max(0, server.getRetryCount());
         RuntimeException lastError = null;
@@ -357,6 +439,8 @@ public class McpService implements ApplicationRunner {
             throw e;
         }
         registeredClients.add(clientName(server));
+        clients.put(clientName(server), wrapper);
+        markHealthy(clientName(server), HEALTHY_PROBE_INTERVAL_MS);
     }
 
     /**
@@ -379,7 +463,7 @@ public class McpService implements ApplicationRunner {
     /**
      * 从 Toolkit 移除该 MCP 的全部工具并关闭客户端。
      */
-    private void unregister(McpServer server) {
+    private synchronized void unregister(McpServer server) {
         String clientName = clientName(server);
         try {
             toolkit.removeMcpClient(clientName).block();
@@ -387,10 +471,88 @@ public class McpService implements ApplicationRunner {
             log.warn("移除 MCP 客户端 [{}] 时出错：{}", clientName, e.getMessage());
         }
         registeredClients.remove(clientName);
+        clients.remove(clientName);
+    }
+
+    /**
+     * 巡检已登记 MCP：单次探测失败只复核、不重连；连续失败才判定断开并重连。
+     * 重连失败按 1→2→4→8→10 分钟退避，避免对不可达服务持续刷日志。
+     */
+    private void checkConnections() {
+        long now = System.currentTimeMillis();
+        for (McpServer server : List.copyOf(managedServers.values())) {
+            String name = clientName(server);
+            ConnState state = connStates.computeIfAbsent(name, key -> new ConnState());
+            if (now < state.nextCheckAt) {
+                continue;
+            }
+            if (isAlive(clients.get(name))) {
+                if (state.down) {
+                    log.info("MCP [{}] 连接已恢复", server.getName());
+                }
+                markHealthy(name, HEALTHY_PROBE_INTERVAL_MS);
+                continue;
+            }
+            state.failures++;
+            if (state.failures < PROBE_FAILURE_THRESHOLD) {
+                state.nextCheckAt = now + PROBE_CONFIRM_INTERVAL_MS;
+                continue;
+            }
+            if (!state.down) {
+                state.down = true;
+                log.warn("MCP [{}] 连接不可用，开始自动重连", server.getName());
+            }
+            try {
+                synchronized (this) {
+                    // 巡检期间配置可能已被删除或更新，这里以最新登记为准
+                    McpServer current = managedServers.get(name);
+                    if (current == null || isAlive(clients.get(name))) {
+                        continue;
+                    }
+                    unregister(current);
+                    register(current);
+                }
+                log.info("MCP [{}] 自动重连成功", server.getName());
+            } catch (RuntimeException e) {
+                state.backoffMs = state.backoffMs == 0
+                        ? RECONNECT_BACKOFF_START_MS
+                        : Math.min(state.backoffMs * 2, RECONNECT_BACKOFF_MAX_MS);
+                state.nextCheckAt = now + state.backoffMs;
+                log.warn("MCP [{}] 自动重连失败，{} 秒后重试：{}",
+                        server.getName(), state.backoffMs / 1000, errorMessage(e));
+            }
+        }
+    }
+
+    /**
+     * 标记连接正常：清零失败计数与退避，并推迟下一次探测。
+     */
+    private void markHealthy(String name, long delayMs) {
+        ConnState state = connStates.computeIfAbsent(name, key -> new ConnState());
+        state.failures = 0;
+        state.backoffMs = 0;
+        state.down = false;
+        state.nextCheckAt = System.currentTimeMillis() + delayMs;
+    }
+
+    /**
+     * 通过一次 listTools 调用探测连接是否可用；超时或异常都视为断开。
+     */
+    private boolean isAlive(McpClientWrapper wrapper) {
+        if (wrapper == null) {
+            return false;
+        }
+        try {
+            return wrapper.listTools().block(Duration.ofSeconds(HEALTH_CHECK_TIMEOUT_SECONDS)) != null;
+        } catch (Exception e) {
+            log.debug("MCP 连通性探测失败：{}", e.getMessage());
+            return false;
+        }
     }
 
     @PreDestroy
     public void destroy() {
+        healthChecker.shutdownNow();
         refreshExecutor.shutdownNow();
         for (String clientName : registeredClients) {
             try {
@@ -400,6 +562,9 @@ public class McpService implements ApplicationRunner {
             }
         }
         registeredClients.clear();
+        clients.clear();
+        managedServers.clear();
+        connStates.clear();
     }
 
     /**
