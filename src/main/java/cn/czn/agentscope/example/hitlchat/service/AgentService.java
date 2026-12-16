@@ -3,6 +3,7 @@ package cn.czn.agentscope.example.hitlchat.service;
 import cn.czn.agentscope.example.hitlchat.dto.ChatEvent;
 import cn.czn.agentscope.example.hitlchat.hook.ToolConfirmationHook;
 import cn.czn.agentscope.example.hitlchat.prompt.AgentPrompts;
+import cn.czn.agentscope.example.hitlchat.tool.HttpApiTool;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.agent.RuntimeContext;
@@ -31,7 +32,9 @@ import io.agentscope.core.permission.PermissionMode;
 import io.agentscope.core.state.AgentState;
 import io.agentscope.core.state.AgentStateStore;
 import io.agentscope.core.tool.AgentTool;
+import io.agentscope.core.tool.ToolCallParam;
 import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.tool.mcp.McpTool;
 import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
 import io.agentscope.extensions.model.ollama.OllamaChatModel;
 import io.agentscope.extensions.model.openai.OpenAIChatModel;
@@ -48,10 +51,16 @@ import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Base64;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -59,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -77,6 +87,16 @@ public class AgentService {
     public static final String AGENT_NAME = "HITL CHAT";
 
     private static final String STATE_KEY = "agent_state";
+
+    /**
+     * 定时任务执行时使用的专用用户，避免占用真实用户的会话列表
+     */
+    private static final String SCHEDULER_USER_ID = "__scheduler__";
+
+    /**
+     * 定时任务的模型执行会话后缀：执行与展示分离，
+     * 执行会话每轮重置，展示会话保留用户追问上下文。
+     */
 
     /**
      * 会话压缩摘要提示词：Harness 默认模板为英文，这里改为中文结构化摘要，
@@ -139,6 +159,11 @@ public class AgentService {
     private final DashScopeChatModel dashScopeChatModel;
 
     private final Toolkit toolkit;
+
+    /**
+     * 记录 MCP / 本地 API 工具的最近执行情况
+     */
+    private final ToolUsageRecorder toolUsageRecorder;
 
     /**
      * 危险工具清单：前端可勾选，持久化到工作区，重启后保留
@@ -434,11 +459,13 @@ public class AgentService {
                 toolResults.computeIfAbsent(e.getToolCallId(), key -> new StringBuilder()).append(e.getDelta());
                 yield null;
             }
-            // 工具结果结束：推送完整结果
+            // 工具结果结束：推送完整结果，并记录 MCP / 本地 API 的最近执行情况
             case ToolResultEndEvent e -> {
                 StringBuilder result = toolResults.remove(e.getToolCallId());
+                String content = result == null ? "" : result.toString();
+                toolUsageRecorder.record(e.getToolCallName(), e.getState(), content);
                 yield ChatEvent.toolResult(e.getToolCallId(), e.getToolCallName(),
-                                result == null ? "" : result.toString(),
+                                content,
                                 e.getState() == null ? null : e.getState().name())
                         .withSource(e.getClass().getSimpleName());
             }
@@ -507,10 +534,20 @@ public class AgentService {
             return;
         }
         List<Msg> context = workspaceSessionStore.readSession(AGENT_NAME, userId, sessionId).stream()
-                .map(message -> Msg.builder()
-                        .role("user".equals(message.get("role")) ? MsgRole.USER : MsgRole.ASSISTANT)
-                        .textContent(message.get("text"))
-                        .build())
+                .map(message -> {
+                    boolean user = "user".equals(message.get("role"));
+                    Msg.Builder builder = Msg.builder()
+                            .role(user ? MsgRole.USER : MsgRole.ASSISTANT)
+                            .textContent(message.get("text"));
+                    // 恢复原消息时间：用户取发起时间，助手取完成时间，保证再次落盘时时间不变；
+                    // 旧消息没有时间时显式置空，避免被恢复时刻覆盖成假时间
+                    String timestamp = user ? message.get("startedAt") : message.get("finishedAt");
+                    if (!StringUtils.hasText(timestamp)) {
+                        timestamp = message.get("startedAt");
+                    }
+                    builder.timestamp(StringUtils.hasText(timestamp) ? timestamp : "");
+                    return builder.build();
+                })
                 .toList();
         sessionStore().save(userId, sessionId, STATE_KEY,
                 AgentState.builder()
@@ -583,11 +620,25 @@ public class AgentService {
      */
     public List<Map<String, Object>> getSessionList(String userId) {
         String uid = userId;
-        Set<String> sessionIds = new LinkedHashSet<>(sessionStore().listSessionIds(uid));
-        sessionIds.addAll(workspaceSessionStore.listSessionIds(AGENT_NAME, uid));
+        Set<String> sessionIds = new LinkedHashSet<>(workspaceSessionStore.listSessionIds(AGENT_NAME, uid));
+        // Harness 状态存储会把含中文等字符的会话 ID 编码成 Base64URL 目录，
+        // 这里还原成可读 ID 并与 session.md 的目录去重，避免同一任务会话出现两次
+        for (String storedId : sessionStore().listSessionIds(uid)) {
+            String readableId = decodeStateSessionId(storedId);
+            String sessionId = readableId != null ? readableId : storedId;
+            if (sessionIds.contains(storedId) || sessionIds.contains(sessionId)) {
+                continue;
+            }
+            sessionIds.add(sessionId);
+        }
         return sessionIds.stream()
                 .map(id -> {
-                    List<Map<String, String>> history = getSessionHistory(uid, id);
+                    // 列表只取标题与条数，不触发历史时间回填
+                    List<Map<String, String>> history =
+                            workspaceSessionStore.readSession(AGENT_NAME, uid, id);
+                    if (history.isEmpty()) {
+                        history = historyFromState(uid, id);
+                    }
                     String title = history.stream()
                             .filter(item -> "user".equals(item.get("role")))
                             .map(item -> item.get("text"))
@@ -609,7 +660,33 @@ public class AgentService {
     }
 
     /**
-     * 查询会话记忆：优先读取工作区 session.md，缺失时回退到内存会话。
+     * 还原 Harness 状态存储的 Base64URL 会话 ID；UUID 等原样 ID 返回 null。
+     */
+    private static String decodeStateSessionId(String storedId) {
+        if (!StringUtils.hasText(storedId) || storedId.contains("-") && storedId.length() == 36) {
+            return null;
+        }
+        try {
+            String decoded = new String(Base64.getUrlDecoder().decode(storedId), StandardCharsets.UTF_8);
+            if (decoded.equals(storedId) || decoded.isBlank()) {
+                return null;
+            }
+            boolean printable = decoded.chars()
+                    .allMatch(c -> c >= 0x20 && c != 0xFFFD);
+            if (!printable) {
+                return null;
+            }
+            // 只看能还原成任务会话或含非 ASCII 的可读名称，避免误判普通 ASCII ID
+            boolean readable = decoded.startsWith("task-") || decoded.chars().anyMatch(c -> c > 0x7F);
+            return readable ? decoded : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /**
+     * 查询会话记忆：优先使用 Harness 上下文，缺失时回退到工作区 session.md。
+     * 展示历史不做应用层压缩，压缩完全由 Harness 的上下文压缩决定。
      * @param userId 用户 ID
      * @param sessionId 会话 ID
      */
@@ -617,8 +694,182 @@ public class AgentService {
         if (!StringUtils.hasText(sessionId)) {
             return List.of();
         }
-        List<Map<String, String>> history = workspaceSessionStore.readSession(AGENT_NAME, userId, sessionId);
-        return history.isEmpty() ? historyFromState(userId, sessionId) : history;
+        List<Map<String, String>> history;
+        if (sessionStore().get(userId, sessionId, STATE_KEY, AgentState.class).isPresent()) {
+            history = historyFromState(userId, sessionId);
+        } else {
+            history = workspaceSessionStore.readSession(AGENT_NAME, userId, sessionId);
+            if (!history.isEmpty()) {
+                history = backfillHistoryTimes(userId, sessionId, history);
+            }
+        }
+        // 压缩摘要消息只展示概要正文，隐藏 Harness 生成的英文说明与 <summary> 标签
+        for (Map<String, String> item : history) {
+            item.put("text", displaySessionText(item.get("text")));
+        }
+        return history;
+    }
+
+    /**
+     * 展示历史压缩：未达到 trigger-messages 时持续累积；
+     * 达到阈值后只保留最新压缩摘要与最近 keep-messages 条消息。
+     */
+    private List<Map<String, String>> compactDisplayHistory(List<Map<String, String>> history,
+                                                            String userId, String sessionId) {
+        Map<String, String> storedSummary = null;
+        List<Map<String, String>> messages = new ArrayList<>();
+        for (Map<String, String> item : history) {
+            if (!isCompactionSummary(item.get("text"))) {
+                messages.add(item);
+                continue;
+            }
+            if (storedSummary == null) {
+                storedSummary = item;
+            }
+        }
+        if (messages.size() < Math.max(1, compactionTriggerMessages)) {
+            return withSummary(storedSummary, messages);
+        }
+        Map<String, String> latestSummary = latestCompactionSummary(userId, sessionId);
+        int keep = Math.max(0, Math.min(compactionKeepMessages, messages.size()));
+        return withSummary(latestSummary != null ? latestSummary : storedSummary,
+                new ArrayList<>(messages.subList(messages.size() - keep, messages.size())));
+    }
+
+    private static List<Map<String, String>> withSummary(Map<String, String> summary,
+                                                         List<Map<String, String>> messages) {
+        if (summary == null) {
+            return messages;
+        }
+        List<Map<String, String>> history = new ArrayList<>(messages.size() + 1);
+        history.add(summary);
+        history.addAll(messages);
+        return history;
+    }
+
+    /**
+     * 状态中最新的压缩摘要，用于展示层压缩时的摘要内容。
+     */
+    private Map<String, String> latestCompactionSummary(String userId, String sessionId) {
+        Msg latest = null;
+        for (Msg msg : sessionStore().get(userId, sessionId, STATE_KEY, AgentState.class)
+                .map(AgentState::getContext)
+                .orElse(List.of())) {
+            if (msg.getRole() != MsgRole.USER || !isCompactionSummary(msg.getTextContent())) {
+                continue;
+            }
+            if (latest == null || compareMessageTime(msg, latest) >= 0) {
+                latest = msg;
+            }
+        }
+        if (latest == null) {
+            return null;
+        }
+        Map<String, String> summary = new LinkedHashMap<>();
+        summary.put("role", "user");
+        summary.put("text", displaySessionText(latest.getTextContent()));
+        if (StringUtils.hasText(latest.getTimestamp())) {
+            summary.put("startedAt", latest.getTimestamp());
+        }
+        return summary;
+    }
+
+    private static int compareMessageTime(Msg left, Msg right) {
+        String leftTime = StringUtils.hasText(left.getTimestamp()) ? left.getTimestamp() : "";
+        String rightTime = StringUtils.hasText(right.getTimestamp()) ? right.getTimestamp() : "";
+        return leftTime.compareTo(rightTime);
+    }
+
+    private static boolean isCompactionSummary(String text) {
+        if (text == null) {
+            return false;
+        }
+        String trimmed = text.strip();
+        return trimmed.startsWith("You are in the middle of a conversation that has been summarized")
+                // 展示端已去掉英文包装的中文摘要
+                || trimmed.startsWith("## 用户目标");
+    }
+
+    /**
+     * 去掉 Harness 压缩摘要消息的英文包装与 &lt;summary&gt; 标签，仅保留摘要正文。
+     */
+    private static String displaySessionText(String text) {
+        if (!isCompactionSummary(text)) {
+            return text;
+        }
+        String trimmed = text.strip();
+        int start = trimmed.indexOf("<summary>");
+        int end = trimmed.lastIndexOf("</summary>");
+        if (start >= 0 && end > start) {
+            return trimmed.substring(start + "<summary>".length(), end).strip();
+        }
+        return trimmed;
+    }
+
+    /**
+     * 旧版会话记忆没有时间标题：按 Harness 事件流（sessions/{id}.jsonl）回填近似时间并写回 session.md。
+     *
+     * <p>事件流只在消息批次级别记录时间，回填结果按批次时间对齐，仅用于展示历史气泡时间。</p>
+     */
+    private List<Map<String, String>> backfillHistoryTimes(String userId, String sessionId,
+                                                           List<Map<String, String>> history) {
+        boolean missing = history.stream()
+                .anyMatch(item -> !StringUtils.hasText(item.get("startedAt")));
+        if (!missing) {
+            return history;
+        }
+        List<Map<String, String>> transcript =
+                workspaceSessionStore.readTranscriptMessages(AGENT_NAME, userId, sessionId);
+        if (transcript.isEmpty()) {
+            return history;
+        }
+        boolean changed = false;
+        int cursor = 0;
+        String previous = null;
+        for (Map<String, String> message : history) {
+            if (StringUtils.hasText(message.get("startedAt"))) {
+                previous = message.get("finishedAt");
+                if (!StringUtils.hasText(previous)) {
+                    previous = message.get("startedAt");
+                }
+                continue;
+            }
+            String role = message.get("role");
+            String text = normalizeHistoryText(message.get("text"));
+            // 从游标之后找到第一条同角色同内容的事件；找不到时游标不前进，
+            // 避免会话记忆里的压缩摘要等无对应事件的消息吞掉后续匹配机会
+            int found = -1;
+            for (int i = cursor; i < transcript.size(); i++) {
+                Map<String, String> event = transcript.get(i);
+                if (role.equals(event.get("role"))
+                        && text.equals(normalizeHistoryText(event.get("text")))) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found < 0) {
+                continue;
+            }
+            Map<String, String> event = transcript.get(found);
+            cursor = found + 1;
+            String time = formatSessionTime(Long.parseLong(event.get("timestamp")));
+            if ("user".equals(role)) {
+                message.put("startedAt", time);
+            } else {
+                message.put("startedAt", previous != null ? previous : time);
+                message.put("finishedAt", time);
+            }
+            previous = time;
+            changed = true;
+        }
+        if (changed) {
+            workspaceSessionStore.saveSession(AGENT_NAME, userId, sessionId, history, System.currentTimeMillis());
+        }
+        return history;
+    }
+
+    private static String normalizeHistoryText(String text) {
+        return text == null ? "" : text.replaceAll("\\s+", "");
     }
 
     /**
@@ -627,16 +878,67 @@ public class AgentService {
      * @param sessionId 会话 ID
      */
     private List<Map<String, String>> historyFromState(String userId, String sessionId) {
-        return sessionStore().get(userId, sessionId, STATE_KEY, AgentState.class)
+        List<Msg> messages = new ArrayList<>();
+        Msg summary = null;
+        for (Msg msg : sessionStore().get(userId, sessionId, STATE_KEY, AgentState.class)
                 .map(AgentState::getContext)
-                .orElse(List.of())
-                .stream()
-                .filter(msg -> msg.getRole() == MsgRole.USER || msg.getRole() == MsgRole.ASSISTANT)
-                .filter(msg -> StringUtils.hasText(msg.getTextContent()))
-                .map(msg -> Map.of(
-                        "role", msg.getRole() == MsgRole.USER ? "user" : "assistant",
-                        "text", msg.getTextContent()))
-                .toList();
+                .orElse(List.of())) {
+            if (msg.getRole() != MsgRole.USER && msg.getRole() != MsgRole.ASSISTANT) {
+                continue;
+            }
+            if (!StringUtils.hasText(msg.getTextContent())) {
+                continue;
+            }
+            if (isCompactionSummary(msg.getTextContent())) {
+                if (summary == null || compareMessageTime(msg, summary) >= 0) {
+                    summary = msg;
+                }
+                continue;
+            }
+            messages.add(msg);
+        }
+        // 压缩后状态里的消息不再按时间排列，先按时间恢复对话顺序
+        messages.sort(Comparator.comparing(msg -> StringUtils.hasText(msg.getTimestamp()) ? msg.getTimestamp() : ""));
+        List<Map<String, String>> history = new ArrayList<>();
+        if (summary != null) {
+            // Harness 压缩摘要固定展示在历史最前面
+            Map<String, String> item = new LinkedHashMap<>();
+            item.put("role", "user");
+            item.put("text", displaySessionText(summary.getTextContent()));
+            if (StringUtils.hasText(summary.getTimestamp())) {
+                item.put("startedAt", summary.getTimestamp());
+            }
+            history.add(item);
+        }
+        String previousTime = null;
+        for (Msg msg : messages) {
+            boolean user = msg.getRole() == MsgRole.USER;
+            String time = StringUtils.hasText(msg.getTimestamp()) ? msg.getTimestamp() : null;
+            Map<String, String> item = new LinkedHashMap<>();
+            item.put("role", user ? "user" : "assistant");
+            item.put("text", msg.getTextContent());
+            if (time != null) {
+                // 助手消息创建于生成结束时，作为完成时间；发起时间取上一条消息时间
+                if (user) {
+                    item.put("startedAt", time);
+                } else {
+                    item.put("startedAt", previousTime != null ? previousTime : time);
+                    item.put("finishedAt", time);
+                }
+                previousTime = time;
+            }
+            history.add(item);
+        }
+        return history;
+    }
+
+    /**
+     * 会话记忆中的时间格式，与 Msg 时间戳保持一致。
+     */
+    private static String formatSessionTime(long epochMillis) {
+        return Instant.ofEpochMilli(epochMillis)
+                .atZone(ZoneId.systemDefault())
+                .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS"));
     }
 
     /**
@@ -679,6 +981,278 @@ public class AgentService {
         }
         dangerousToolStore.setDangerous(toolName, dangerous);
         return true;
+    }
+
+    /**
+     * 判断工具是否可用于定时任务。
+     *
+     * <p>仅共享 Toolkit 中的 MCP、本地 API 与业务工具可被调度；记忆、会话、技能、
+     * 子代理等内容类内置工具依赖当前对话上下文，不参与定时任务。</p>
+     */
+    public boolean isSchedulableTool(String toolName) {
+        return StringUtils.hasText(toolName)
+                && toolkit.getTool(toolName) != null
+                && !dangerousToolStore.isDangerous(toolName);
+    }
+
+    /**
+     * 定时任务可选的工具清单，按 MCP / 本地 API / 业务工具分类，供前端分组展示。
+     */
+    public List<Map<String, Object>> getSchedulableTools() {
+        List<Map<String, Object>> tools = new ArrayList<>();
+        for (String toolName : toolkit.getToolNames()) {
+            AgentTool tool = toolkit.getTool(toolName);
+            if (tool == null || dangerousToolStore.isDangerous(toolName)) {
+                continue;
+            }
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", toolName);
+            item.put("description", tool.getDescription());
+            item.put("sourceType", sourceTypeOf(tool));
+            tools.add(item);
+        }
+        tools.sort(Comparator.comparing(item -> String.valueOf(item.get("name"))));
+        return tools;
+    }
+
+    private String sourceTypeOf(AgentTool tool) {
+        if (tool instanceof McpTool) {
+            return "mcp";
+        }
+        if (tool instanceof HttpApiTool) {
+            return "localApi";
+        }
+        return "business";
+    }
+
+    /**
+     * 直接调用共享 Toolkit 中的工具，用于参数已明确的定时任务。
+     *
+     * <p>仅支持通过 MCP 或内置注册进入共享 Toolkit 的工具；Harness 内置工具
+     * 没有独立的调用入口，应清空参数交给 {@link #runAgentTask} 执行。</p>
+     *
+     * @param toolName 工具名称
+     * @param input    工具入参
+     * @return 工具返回的文本结果
+     */
+    public String callToolDirectly(String toolName, Map<String, Object> input) {
+        if (!StringUtils.hasText(toolName) || toolkit.getTool(toolName) == null) {
+            throw new IllegalArgumentException("工具 " + toolName + " 不支持直接调用，请清空参数由 Agent 执行");
+        }
+        Map<String, Object> arguments = input == null ? Map.of() : input;
+        String content;
+        try {
+            content = OBJECT_MAPPER.writeValueAsString(arguments);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("工具参数无法序列化：" + e.getMessage(), e);
+        }
+        ToolUseBlock toolUse = ToolUseBlock.builder()
+                .id(UUID.randomUUID().toString())
+                .name(toolName)
+                .input(arguments)
+                .content(content)
+                .build();
+        ToolResultBlock result = toolkit.callTool(ToolCallParam.builder()
+                        .toolUseBlock(toolUse)
+                        .input(arguments)
+                        .build())
+                .block(Duration.ofMinutes(2));
+        if (result == null) {
+            throw new IllegalStateException("工具 " + toolName + " 未返回结果");
+        }
+        String text = textOf(result.getOutput());
+        ToolResultState state = result.getState();
+        toolUsageRecorder.record(toolName, state, text);
+        if (state == ToolResultState.ERROR
+                || state == ToolResultState.DENIED
+                || state == ToolResultState.INTERRUPTED) {
+            throw new IllegalStateException("工具 " + toolName + " 执行失败：" + text);
+        }
+        return text;
+    }
+
+    /**
+     * 用 Agent 执行定时任务：直接在任务会话中运行，历史与压缩完全交给 Harness。
+     *
+     * <p>用户维度的会话记忆（agent_state、session.md、Harness 长期记忆）都按 userId 隔离，
+     * 因此任务会话必须挂在创建用户名下，避免多用户的任务记忆互相串用。</p>
+     *
+     * @param taskId   任务主键
+     * @param userId   任务归属用户，即结果推送用户；为空时归入调度专用用户
+     * @param taskName 任务名称
+     * @param purpose  用途说明，作为任务目标交给 Agent
+     * @param params   任务参数 JSON，可为空
+     * @return Agent 输出的文本结果
+     */
+    public String runAgentTask(long taskId, String userId, String taskName, String purpose, String params) {
+        String taskUserId = StringUtils.hasText(userId) ? userId.trim() : SCHEDULER_USER_ID;
+        String taskSessionId = taskSessionId(taskId, taskName);
+        StringBuilder prompt = new StringBuilder("【定时任务】：").append(taskName);
+        if (StringUtils.hasText(purpose)) {
+            prompt.append("\n任务目标：").append(purpose);
+        }
+        if (StringUtils.hasText(params)) {
+            prompt.append("\n任务参数：").append(params);
+        }
+        prompt.append("\n请按任务目标完成执行，并直接输出可推送给用户的最终结果。");
+
+        HarnessAgent agent = createAgent("DASHSCOPE", taskUserId, taskSessionId, prompt.toString());
+        try {
+            RuntimeContext context = RuntimeContext.builder()
+                    .userId(taskUserId)
+                    .sessionId(taskSessionId)
+                    .build();
+            Msg result = agent.call(Msg.builder().textContent(prompt.toString()).build(), context)
+                    .block(Duration.ofMinutes(5));
+            String text = textOf(result);
+            if (!StringUtils.hasText(text)) {
+                throw new IllegalStateException("Agent 未返回结果");
+            }
+            persistSession(taskUserId, taskSessionId);
+            return text;
+        } finally {
+            runningAgent.remove(agentKey(taskUserId, taskSessionId));
+        }
+    }
+
+    /**
+     * 任务对应的会话 ID，供调度器推送结果时复用同一个会话。
+     */
+    public String taskSessionIdFor(long taskId, String taskName) {
+        return taskSessionId(taskId, taskName);
+    }
+
+    /**
+     * 定时任务会话 ID：task-<主键>-<任务名>，便于在会话目录中直接识别对应任务。
+     *
+     * <p>任务名中的空白与文件系统非法字符替换为 -，并限制长度，避免路径过长。</p>
+     */
+    private static String taskSessionId(long taskId, String taskName) {
+        String name = StringUtils.hasText(taskName) ? taskName.trim() : "";
+        name = name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}\\s]+", "-")
+                .replaceAll("-+", "-")
+                .replaceAll("^[-_]+|[-_]+$", "");
+        if (name.length() > 40) {
+            name = name.substring(0, 40);
+        }
+        return name.isEmpty() ? "task-" + taskId : "task-" + taskId + "-" + name;
+    }
+
+    /**
+     * 把定时任务结果追加到用户的会话记忆，供前端历史列表与打开会话时展示。
+     *
+     * <p>目标会话正在对话时跳过写入，避免覆盖运行中的会话上下文。</p>
+     *
+     * @return 是否写入成功
+     */
+    public boolean appendTaskResult(String userId,
+                                    String sessionId,
+                                    String taskName,
+                                    String purpose,
+                                    String result) {
+        if (!StringUtils.hasText(userId) || !StringUtils.hasText(sessionId) || !StringUtils.hasText(result)) {
+            return false;
+        }
+        if (runningAgent.containsKey(agentKey(userId, sessionId))) {
+            return false;
+        }
+        String header = "【定时任务】" + taskName
+                + (StringUtils.hasText(purpose) ? "\n" + purpose : "");
+        String content = "【定时任务结果】" + taskName + "\n" + result;
+        Optional<AgentState> stateOptional = sessionStore().get(userId, sessionId, STATE_KEY, AgentState.class);
+        List<Map<String, String>> history = new ArrayList<>();
+        if (stateOptional.isPresent()) {
+            history.addAll(historyFromState(userId, sessionId));
+        }
+        if (history.isEmpty()) {
+            history.addAll(workspaceSessionStore.readSession(AGENT_NAME, userId, sessionId));
+        }
+        String pushedAt = formatSessionTime(System.currentTimeMillis());
+        Map<String, String> pushed = new LinkedHashMap<>();
+        pushed.put("role", "user");
+        pushed.put("text", header);
+        pushed.put("startedAt", pushedAt);
+        pushed.put("finishedAt", pushedAt);
+        Map<String, String> answer = new LinkedHashMap<>();
+        answer.put("role", "assistant");
+        answer.put("text", content);
+        answer.put("startedAt", pushedAt);
+        answer.put("finishedAt", pushedAt);
+        history.add(pushed);
+        history.add(answer);
+        history = compactDisplayHistory(history, userId, sessionId);
+        workspaceSessionStore.saveSession(AGENT_NAME, userId, sessionId, history, System.currentTimeMillis());
+        stateOptional.ifPresent(state -> {
+            state.contextMutable().add(Msg.builder()
+                    .name("scheduler")
+                    .role(MsgRole.USER)
+                    .textContent(header)
+                    .timestamp(pushedAt)
+                    .build());
+            state.contextMutable().add(Msg.builder()
+                    .name(AGENT_NAME)
+                    .role(MsgRole.ASSISTANT)
+                    .textContent(content)
+                    .timestamp(pushedAt)
+                    .build());
+            trimTaskSessionStateContext(state);
+            sessionStore().save(userId, sessionId, STATE_KEY, state);
+        });
+        return true;
+    }
+
+    /**
+     * 展示会话的上下文只由定时任务推送追加，不会触发 Harness 压缩，
+     * 超过阈值时保留最近 keep 条纯文本消息，避免上下文无限增长。
+     * 含工具调用的上下文交给 Harness 压缩，防止拆散 tool_use / tool_result。
+     */
+    private void trimTaskSessionStateContext(AgentState state) {
+        List<Msg> context = state.contextMutable();
+        if (context.size() <= Math.max(1, compactionTriggerMessages)) {
+            return;
+        }
+        boolean hasToolBlocks = context.stream().anyMatch(msg ->
+                !isEmptyBlocks(msg.getContentBlocks(ToolUseBlock.class))
+                        || !isEmptyBlocks(msg.getContentBlocks(ToolResultBlock.class)));
+        if (hasToolBlocks) {
+            return;
+        }
+        int keep = Math.max(1, Math.min(compactionKeepMessages, context.size()));
+        context.subList(0, context.size() - keep).clear();
+    }
+
+    private static boolean isEmptyBlocks(List<?> blocks) {
+        return blocks == null || blocks.isEmpty();
+    }
+
+    /**
+     * 提取工具结果中的文本块。
+     */
+    private String textOf(List<ContentBlock> blocks) {
+        if (blocks == null || blocks.isEmpty()) {
+            return "";
+        }
+        return blocks.stream()
+                .filter(TextBlock.class::isInstance)
+                .map(TextBlock.class::cast)
+                .map(TextBlock::getText)
+                .collect(Collectors.joining("\n"));
+    }
+
+    /**
+     * 提取 Agent 返回消息中的文本块。
+     */
+    private String textOf(Msg msg) {
+        if (msg == null) {
+            return "";
+        }
+        List<TextBlock> blocks = msg.getContentBlocks(TextBlock.class);
+        if (blocks == null || blocks.isEmpty()) {
+            return "";
+        }
+        return blocks.stream()
+                .map(TextBlock::getText)
+                .collect(Collectors.joining("\n"));
     }
 
     /**

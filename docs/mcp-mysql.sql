@@ -26,6 +26,9 @@ CREATE TABLE IF NOT EXISTS mcp_server (
     enable_tools  TEXT            NULL COMMENT '启用的工具名 JSON 数组，为空表示全部启用',
     enabled       TINYINT(1)      NOT NULL DEFAULT 1 COMMENT '是否启用：1 启用，0 停用',
     retry_count   INT             NOT NULL DEFAULT 3 COMMENT '连接失败重试次数',
+    last_run_at   DATETIME        NULL COMMENT '最近一次工具执行时间',
+    last_status   VARCHAR(16)     NULL COMMENT '最近执行状态：SUCCESS/ERROR/DENIED/INTERRUPTED',
+    last_message  VARCHAR(500)    NULL COMMENT '最近执行结果摘要',
     created_at    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -33,6 +36,11 @@ CREATE TABLE IF NOT EXISTS mcp_server (
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COMMENT = 'MCP 服务配置';
+
+-- 已有 mcp_server 表时，应用启动会自动补充以下列；手工升级可执行：
+-- ALTER TABLE mcp_server ADD COLUMN last_run_at DATETIME NULL COMMENT '最近一次工具执行时间';
+-- ALTER TABLE mcp_server ADD COLUMN last_status VARCHAR(16) NULL COMMENT '最近执行状态';
+-- ALTER TABLE mcp_server ADD COLUMN last_message VARCHAR(500) NULL COMMENT '最近执行结果摘要';
 
 -- 3. 真实可用的示例：DeepWiki 公共 MCP（Streamable HTTP，无需鉴权）
 --    已在当前环境验证可连接，注册后可用工具：read_wiki_structure、read_wiki_contents、ask_wiki_question
@@ -71,6 +79,9 @@ CREATE TABLE IF NOT EXISTS local_api_tool (
     category    VARCHAR(32)     NULL COMMENT '认证类别，对应 auth_config.category',
     params      TEXT            NULL COMMENT '参数定义 JSON 数组',
     enabled     TINYINT(1)      NOT NULL DEFAULT 1 COMMENT '是否启用：1 启用，0 停用',
+    last_run_at DATETIME        NULL COMMENT '最近一次工具执行时间',
+    last_status VARCHAR(16)     NULL COMMENT '最近执行状态：SUCCESS/ERROR/DENIED/INTERRUPTED',
+    last_message VARCHAR(500)   NULL COMMENT '最近执行结果摘要',
     created_at  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -78,6 +89,11 @@ CREATE TABLE IF NOT EXISTS local_api_tool (
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COMMENT = '本地系统 API 工具配置';
+
+-- 已有 local_api_tool 表时，应用启动会自动补充以下列；手工升级可执行：
+-- ALTER TABLE local_api_tool ADD COLUMN last_run_at DATETIME NULL COMMENT '最近一次工具执行时间';
+-- ALTER TABLE local_api_tool ADD COLUMN last_status VARCHAR(16) NULL COMMENT '最近执行状态';
+-- ALTER TABLE local_api_tool ADD COLUMN last_message VARCHAR(500) NULL COMMENT '最近执行结果摘要';
 
 -- ============================================================
 -- 5. 认证配置表
@@ -94,6 +110,57 @@ CREATE TABLE IF NOT EXISTS auth_config (
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COMMENT = '认证配置';
+
+-- ============================================================
+-- 6. 动态定时任务表
+-- handler 填写实现 ScheduledTaskHandler 的 Spring Bean 名称，调度器按名称解析执行。
+-- cron 为 Spring 6 段表达式（秒 分 时 日 月 周），时区默认为 Asia/Shanghai。
+-- 应用启动时会尝试自动建表，此处的语句用于手动初始化或排查。
+-- ============================================================
+CREATE TABLE IF NOT EXISTS scheduled_task (
+    id                BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    name              VARCHAR(100)    NOT NULL COMMENT '任务名称，全局唯一',
+    target_type       VARCHAR(16)     NOT NULL DEFAULT 'HANDLER' COMMENT '目标类型：HANDLER=内置处理器，TOOL=工具',
+    handler           VARCHAR(100)    NOT NULL COMMENT '执行目标：处理器 Spring Bean 名称或工具名称',
+    purpose           VARCHAR(500)    NULL COMMENT '用途说明：该任务要完成什么',
+    cron              VARCHAR(64)     NOT NULL COMMENT 'Spring 6 段 cron 表达式（由执行频率自动生成）',
+    zone              VARCHAR(32)     NOT NULL DEFAULT 'Asia/Shanghai' COMMENT '调度时区',
+    params            TEXT            NULL COMMENT '执行参数 JSON；工具任务留空时由 Agent 按用途说明执行',
+    notify_user_id    VARCHAR(100)    NULL COMMENT '结果推送用户',
+    notify_session_id VARCHAR(200)    NULL COMMENT '结果推送会话，为空时不推送',
+    enabled           TINYINT(1)      NOT NULL DEFAULT 1 COMMENT '是否启用：1 启用，0 停用',
+    last_run_at       DATETIME        NULL COMMENT '最近执行开始时间',
+    last_status       VARCHAR(16)     NULL COMMENT '最近执行状态：RUNNING/SUCCESS/FAILED',
+    last_message      VARCHAR(500)    NULL COMMENT '最近执行结果说明',
+    next_run_at       DATETIME        NULL COMMENT '下次预计执行时间',
+    created_at        DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    updated_at        DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_scheduled_task_name (name)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COMMENT = '动态定时任务';
+-- 说明：已有 scheduled_task 表时，应用启动会自动补充 target_type / purpose /
+-- notify_user_id / notify_session_id 四个新列，无需手工执行 ALTER。
+
+-- ============================================================
+-- 7. 定时任务执行日志表
+-- ============================================================
+CREATE TABLE IF NOT EXISTS scheduled_task_run_log (
+    id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    task_id     BIGINT UNSIGNED NOT NULL COMMENT '任务主键',
+    started_at  DATETIME        NOT NULL COMMENT '开始时间',
+    finished_at DATETIME        NULL COMMENT '结束时间',
+    status      VARCHAR(16)     NOT NULL COMMENT '状态：RUNNING/SUCCESS/FAILED',
+    message     LONGTEXT        NULL COMMENT '执行结果说明（完整输出，含失败堆栈信息）',
+    PRIMARY KEY (id),
+    KEY idx_scheduled_task_run_log_task (task_id, started_at)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4
+  COMMENT = '定时任务执行日志';
+
+-- 旧版本若把 message 建成 VARCHAR(1000)，应用启动会自动升级为 LONGTEXT；手工升级可执行：
+-- ALTER TABLE scheduled_task_run_log MODIFY COLUMN message LONGTEXT NULL COMMENT '执行结果说明';
 
 
 

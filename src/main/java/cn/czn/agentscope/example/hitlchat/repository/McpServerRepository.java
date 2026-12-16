@@ -35,14 +35,15 @@ public class McpServerRepository {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     private static final String COLUMNS =
-            "id, name, transport, command, args, env, url, category, query_params, enable_tools, enabled, retry_count";
+            "id, name, transport, command, args, env, url, category, query_params, enable_tools, enabled, retry_count,"
+                    + " created_at, last_run_at, last_status, last_message";
 
     private static final int DEFAULT_RETRY_COUNT = 3;
 
     private final JdbcTemplate jdbcTemplate;
 
     /**
-     * 启动时为旧表补充 category、retry_count 列。
+     * 启动时为旧表补充 category、retry_count 以及执行统计列。
      */
     @PostConstruct
     public void migrate() {
@@ -50,6 +51,14 @@ public class McpServerRepository {
                 + " COMMENT '认证类别，对应 auth_config.category' AFTER url");
         addColumnIfMissing("retry_count", "ALTER TABLE mcp_server ADD COLUMN retry_count INT NOT NULL DEFAULT 3"
                 + " COMMENT '连接失败重试次数' AFTER enabled");
+        addColumnIfMissing("created_at", "ALTER TABLE mcp_server ADD COLUMN created_at DATETIME NOT NULL"
+                + " DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间'");
+        addColumnIfMissing("last_run_at", "ALTER TABLE mcp_server ADD COLUMN last_run_at DATETIME NULL"
+                + " COMMENT '最近一次调用时间'");
+        addColumnIfMissing("last_status", "ALTER TABLE mcp_server ADD COLUMN last_status VARCHAR(16) NULL"
+                + " COMMENT '最近一次调用状态'");
+        addColumnIfMissing("last_message", "ALTER TABLE mcp_server ADD COLUMN last_message VARCHAR(500) NULL"
+                + " COMMENT '最近一次调用结果摘要'");
     }
 
     private void addColumnIfMissing(String column, String ddl) {
@@ -111,6 +120,15 @@ public class McpServerRepository {
     }
 
     /**
+     * 记录最近一次工具调用结果，供列表展示与时间段筛选。
+     */
+    public int updateLastRun(long id, String status, String message) {
+        return jdbcTemplate.update(
+                "UPDATE mcp_server SET last_run_at = NOW(), last_status = ?, last_message = ? WHERE id = ?",
+                status, message, id);
+    }
+
+    /**
      * 更新 MCP 配置。
      */
     public int update(McpServer server) {
@@ -147,7 +165,15 @@ public class McpServerRepository {
         server.setEnableTools(toStringList(resultSet.getString("enable_tools")));
         server.setEnabled(resultSet.getBoolean("enabled"));
         server.setRetryCount(resultSet.getInt("retry_count"));
+        server.setCreatedAt(toLocalDateTime(resultSet.getTimestamp("created_at")));
+        server.setLastRunAt(toLocalDateTime(resultSet.getTimestamp("last_run_at")));
+        server.setLastStatus(resultSet.getString("last_status"));
+        server.setLastMessage(resultSet.getString("last_message"));
         return server;
+    }
+
+    private java.time.LocalDateTime toLocalDateTime(java.sql.Timestamp timestamp) {
+        return timestamp == null ? null : timestamp.toLocalDateTime();
     }
 
     private int retryCount(McpServer server) {

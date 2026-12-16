@@ -28,12 +28,13 @@ public class LocalApiToolRepository {
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
-    private static final String COLUMNS = "id, name, description, method, url, category, params, enabled";
+    private static final String COLUMNS = "id, name, description, method, url, category, params, enabled,"
+            + " created_at, last_run_at, last_status, last_message";
 
     private final JdbcTemplate jdbcTemplate;
 
     /**
-     * 启动时为旧表补充 category 列，保证按类别动态注入 token 可用。
+     * 启动时为旧表补充 category 与执行统计列，保证按类别动态注入 token、列表可展示最近执行情况。
      */
     @PostConstruct
     public void migrate() {
@@ -47,6 +48,25 @@ public class LocalApiToolRepository {
             }
         } catch (Exception e) {
             log.warn("local_api_tool 表结构迁移失败：{}", e.getMessage());
+        }
+        addColumnIfMissing("created_at", "ALTER TABLE local_api_tool ADD COLUMN created_at DATETIME NOT NULL"
+                + " DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间'");
+        addColumnIfMissing("last_run_at", "ALTER TABLE local_api_tool ADD COLUMN last_run_at DATETIME NULL"
+                + " COMMENT '最近一次调用时间'");
+        addColumnIfMissing("last_status", "ALTER TABLE local_api_tool ADD COLUMN last_status VARCHAR(16) NULL"
+                + " COMMENT '最近一次调用状态'");
+        addColumnIfMissing("last_message", "ALTER TABLE local_api_tool ADD COLUMN last_message VARCHAR(500) NULL"
+                + " COMMENT '最近一次调用结果摘要'");
+    }
+
+    private void addColumnIfMissing(String column, String ddl) {
+        try {
+            if (!columnExists(column)) {
+                jdbcTemplate.execute(ddl);
+                log.info("local_api_tool 已补充 {} 列", column);
+            }
+        } catch (Exception e) {
+            log.warn("local_api_tool 补充 {} 列失败：{}", column, e.getMessage());
         }
     }
 
@@ -106,6 +126,15 @@ public class LocalApiToolRepository {
         return jdbcTemplate.update("DELETE FROM local_api_tool WHERE id = ?", id);
     }
 
+    /**
+     * 记录最近一次工具调用结果，供列表展示与时间段筛选。
+     */
+    public int updateLastRun(long id, String status, String message) {
+        return jdbcTemplate.update(
+                "UPDATE local_api_tool SET last_run_at = NOW(), last_status = ?, last_message = ? WHERE id = ?",
+                status, message, id);
+    }
+
     private LocalApiToolConfig mapRow(java.sql.ResultSet resultSet, int rowNum) throws java.sql.SQLException {
         LocalApiToolConfig config = new LocalApiToolConfig();
         config.setId(resultSet.getLong("id"));
@@ -116,6 +145,12 @@ public class LocalApiToolRepository {
         config.setCategory(resultSet.getString("category"));
         config.setParams(toParamList(resultSet.getString("params")));
         config.setEnabled(resultSet.getBoolean("enabled"));
+        java.sql.Timestamp createdAt = resultSet.getTimestamp("created_at");
+        config.setCreatedAt(createdAt == null ? null : createdAt.toLocalDateTime());
+        java.sql.Timestamp lastRunAt = resultSet.getTimestamp("last_run_at");
+        config.setLastRunAt(lastRunAt == null ? null : lastRunAt.toLocalDateTime());
+        config.setLastStatus(resultSet.getString("last_status"));
+        config.setLastMessage(resultSet.getString("last_message"));
         return config;
     }
 

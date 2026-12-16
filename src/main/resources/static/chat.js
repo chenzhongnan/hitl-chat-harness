@@ -238,6 +238,12 @@ $('sessions').onchange = () => select($('sessions').value).catch(notice);
 $('interrupt').onclick = () => action(() => request(`${path()}/interrupt`, { run_id: (pendingRun || snapshot?.turns.at(-1)).runId }));
 $('resume').onclick = () => action(() => request(`${path()}/turns/${snapshot.turns.at(-1).turnId}/resume`, {}));
 $('close-detail').onclick = () => $('detail').close();
+// 点击弹窗空白背景（backdrop）时自动关闭
+for (const dialog of document.querySelectorAll('dialog')) {
+    dialog.addEventListener('click', event => {
+        if (event.target === dialog) dialog.close();
+    });
+}
 for (const button of document.querySelectorAll('[data-prompt]')) button.onclick = () => { $('prompt').value = button.dataset.prompt; $('prompt').focus(); };
 // Inbox acceptance can change the queue without advancing the execution-event cursor.
 setInterval(() => { if (connected && !document.hidden) scheduleSnapshot(); }, 2000);

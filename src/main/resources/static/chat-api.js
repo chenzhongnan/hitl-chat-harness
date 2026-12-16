@@ -84,6 +84,53 @@ async function refreshSessions() {
     renderHistory();
 }
 
+let notificationSource = null;
+let pendingNotifySessionId = null;
+
+/**
+ * 定时任务推送会话后自动切换：正在流式输出时先记下，结束后再切换。
+ */
+function switchToNotifiedSession(id) {
+    if (!id) return;
+    if (streaming) {
+        pendingNotifySessionId = id;
+        return;
+    }
+    pendingNotifySessionId = null;
+    if (id !== sessionId) {
+        openConversation(id);
+    }
+}
+
+/**
+ * 订阅定时任务通知：任务执行完成后刷新会话列表，并自动切换到推送会话。
+ */
+function connectNotifications() {
+    if (notificationSource) {
+        notificationSource.close();
+    }
+    notificationSource = new EventSource(
+        `/api/notifications/stream?userId=${encodeURIComponent(userId)}`);
+    notificationSource.addEventListener('scheduled-task', event => {
+        let payload = null;
+        try {
+            payload = JSON.parse(event.data);
+        } catch (error) {
+            console.error('定时任务通知解析失败', error);
+        }
+        if (payload) {
+            setStatus(`定时任务「${payload.taskName}」执行完成${payload.delivered ? '，已切换到推送会话' : ''}`);
+        }
+        refreshSessions().then(() => {
+            if (payload && payload.delivered && payload.sessionId) {
+                switchToNotifiedSession(payload.sessionId);
+            }
+        });
+    });
+    // EventSource 断开后会自动重连，这里无需额外处理
+    notificationSource.onerror = () => {};
+}
+
 function renderHistory() {
     const select = $('history');
     select.replaceChildren();
@@ -136,7 +183,9 @@ async function openConversation(id) {
     const items = await fetchSessionHistory(id);
     for (const item of items) {
         const user = item.role === 'user' || item.role === '你';
-        mdSet(message(user ? '你' : '助手', user ? 'user' : 'assistant'), user ? item.text : sanitizeTimelineAnswer(item.text));
+        const bubble = message(user ? '你' : '助手', user ? 'user' : 'assistant');
+        mdSet(bubble, user ? item.text : sanitizeTimelineAnswer(item.text));
+        applyHistoryTime(bubble, item);
     }
     if (!items.length) {
         $('messages').appendChild(emptyState());
@@ -163,7 +212,10 @@ async function openConversation(id) {
 }
 
 $('history').onchange = event => openConversation(event.target.value);
-resolveUserId().finally(refreshSessions);
+resolveUserId().finally(() => {
+    refreshSessions();
+    connectNotifications();
+});
 
 $('model-select').onchange = () => localStorage.setItem('chat-api.model', $('model-select').value);
 const savedModel = localStorage.getItem('chat-api.model');
@@ -298,6 +350,33 @@ let toolCache = { tools: [], sources: new Map() };
 const collapsedToolGroups = new Set(
     JSON.parse(localStorage.getItem('chat-api.collapsedToolGroups') || '[]')
 );
+
+/* 让工具抽屉里的筛选按钮与当前状态保持一致 */
+function syncToolFilterButtons() {
+    $('tool-filters').querySelectorAll('.tool-filter').forEach(item => {
+        item.classList.toggle('active', item.dataset.filter === toolFilter);
+    });
+    $('tool-source-filters').querySelectorAll('.tool-filter').forEach(item => {
+        const isAll = item.dataset.source === 'all';
+        item.classList.toggle('active', isAll
+            ? toolSourceFilters.size === 0
+            : toolSourceFilters.has(item.dataset.source));
+    });
+    $('tool-sort').value = toolSort;
+}
+
+/* 点击侧栏工具卡片：打开抽屉并展示该卡片对应的数据 */
+function openToolPanelPreset(preset) {
+    toolQuery = '';
+    $('tool-search').value = '';
+    toolFilter = preset === 'dangerous' ? 'dangerous' : 'all';
+    // 卡片统计的是全部工具，因此清空来源限制，避免内置工具被默认隐藏
+    toolSourceFilters.clear();
+    if (preset === 'source') toolSort = 'source';
+    syncToolFilterButtons();
+    renderToolGroups();
+    $('tool-dialog').showModal();
+}
 
 /* 内置工具按名称前缀再分一层，避免全部堆在一个分组里 */
 function builtinGroupOf(name) {
@@ -611,24 +690,139 @@ function mcpRow(server) {
     remove.onclick = () => deleteMcp(server);
     actions.append(toggle, edit, remove);
 
-    item.append(title, line, toolList, actions);
+    item.append(title, line, runMetaLine(server, '该 MCP 尚未被调用'), toolList, actions);
     return item;
 }
 
+/* 认证类别卡片：侧栏与抽屉共用，点击后按类别打开抽屉筛选 */
+function categoryCard(label, count, value, activeValue, onSelect) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'task-summary-card';
+    if (activeValue === value) card.classList.add('active');
+    const number = document.createElement('b');
+    number.textContent = count;
+    const text = document.createElement('span');
+    text.textContent = label;
+    text.title = label;
+    card.append(number, text);
+    card.onclick = () => onSelect(value);
+    return card;
+}
+
+function categoryPlaceholderCard(text) {
+    const card = document.createElement('div');
+    card.className = 'task-summary-card';
+    const number = document.createElement('b');
+    number.textContent = '—';
+    const label = document.createElement('span');
+    label.textContent = text;
+    card.append(number, label);
+    return card;
+}
+
+/* MCP 服务：按认证类别生成卡片，点击卡片打开抽屉并筛选 */
+const CATEGORY_KEYS = ['一线通', '其它', '__none__'];
+
+let mcpCache = [];
+let mcpFilter = 'all';
+let mcpTimeRange = { createdStart: null, createdEnd: null, lastStart: null, lastEnd: null };
+
+function mcpCategoryKey(server) {
+    return server.category || '__none__';
+}
+
+function mcpCategoryLabel(key) {
+    return key === '__none__' ? '无需认证' : key;
+}
+
+function mcpMatchesFilter(server) {
+    const { createdStart, createdEnd, lastStart, lastEnd } = mcpTimeRange;
+    return (mcpFilter === 'all' || mcpCategoryKey(server) === mcpFilter)
+        && inTimeRange(server.createdAt, createdStart, createdEnd)
+        && inTimeRange(server.lastRunAt, lastStart, lastEnd);
+}
+
+/* 同时刷新侧栏与抽屉里的类别卡片，保持高亮状态一致 */
+function renderMcpCards() {
+    const categories = new Map();
+    for (const server of mcpCache) {
+        const key = mcpCategoryKey(server);
+        categories.set(key, (categories.get(key) || 0) + 1);
+    }
+    const items = [['全部', mcpCache.length, 'all']];
+    for (const key of CATEGORY_KEYS) {
+        items.push([mcpCategoryLabel(key), categories.get(key) || 0, key]);
+    }
+    for (const id of ['mcp-side-cards', 'mcp-panel-cards']) {
+        const container = $(id);
+        if (!container) continue;
+        container.replaceChildren(...items.map(([label, count, value]) =>
+            categoryCard(label, count, value, mcpFilter, openMcpPanel)));
+    }
+}
+
+function renderMcpPanel() {
+    const list = $('mcp-panel-list');
+    if (!list) return;
+    const categoryCount = new Set(mcpCache.map(mcpCategoryKey)).size;
+    $('mcp-panel-summary').textContent = mcpCache.length
+        ? `共 ${mcpCache.length} 个 MCP · ${categoryCount} 个类别`
+        : '暂无 MCP 服务';
+    if (!mcpCache.length) {
+        setPanelFilterHint('mcp-filter-hint', '');
+        list.replaceChildren(toolItem('暂无 MCP 服务', true));
+        return;
+    }
+    const servers = mcpCache.filter(mcpMatchesFilter);
+    const rangeActive = Object.values(mcpTimeRange).some(value => value != null);
+    setPanelFilterHint('mcp-filter-hint',
+        servers.length === mcpCache.length && !rangeActive && mcpFilter === 'all'
+            ? ''
+            : `筛选结果：${servers.length} / ${mcpCache.length} 个 MCP`);
+    list.replaceChildren(...(servers.length
+        ? servers.map(mcpRow)
+        : [toolItem('没有符合条件的 MCP 服务', true)]));
+}
+
+/* 应用 MCP 抽屉的时间段筛选 */
+function applyMcpFilters() {
+    const range = readPanelTimeRange('mcp', 'mcp-filter-hint');
+    if (!range) return false;
+    mcpTimeRange = range;
+    renderMcpPanel();
+    return true;
+}
+
+/* 打开 MCP 抽屉；传入类别卡片对应的筛选值 */
+function openMcpPanel(filter = 'all') {
+    mcpFilter = filter;
+    clearPanelTimeFields('mcp');
+    mcpTimeRange = { createdStart: null, createdEnd: null, lastStart: null, lastEnd: null };
+    setPanelFilterHint('mcp-filter-hint', '');
+    renderMcpCards();
+    renderMcpPanel();
+    $('mcp-panel').showModal();
+    loadMcps();
+}
+
 async function loadMcps() {
-    const list = $('mcp-list');
     try {
         const response = await fetch('/api/mcp');
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const servers = await response.json();
-        if (!servers.length) {
-            list.replaceChildren(toolItem('暂无 MCP 服务', true));
-            return;
-        }
-        list.replaceChildren(...servers.map(mcpRow));
+        mcpCache = await response.json();
+        renderMcpCards();
+        renderMcpPanel();
     } catch (error) {
         console.error('MCP 列表加载失败', error);
-        list.replaceChildren(toolItem(`MCP 加载失败：${error.message}`, true));
+        mcpCache = [];
+        const sideCards = $('mcp-side-cards');
+        if (sideCards) {
+            sideCards.replaceChildren(categoryPlaceholderCard(`MCP 加载失败：${error.message}`));
+        }
+        $('mcp-panel-cards')?.replaceChildren(categoryPlaceholderCard('MCP 加载失败'));
+        $('mcp-panel-summary').textContent = 'MCP 加载失败';
+        $('mcp-panel-list')?.replaceChildren(toolItem(`MCP 加载失败：${error.message}`, true));
     }
 }
 
@@ -753,6 +947,96 @@ function apiParamsToText(params) {
     return params && params.length ? JSON.stringify(params, null, 2) : '';
 }
 
+/* 本地 API：按认证类别生成卡片，点击卡片打开抽屉并筛选 */
+let apiCache = [];
+let apiFilter = 'all';
+let apiTimeRange = { createdStart: null, createdEnd: null, lastStart: null, lastEnd: null };
+
+function apiCategoryKey(tool) {
+    return tool.category || '__none__';
+}
+
+function apiCategoryLabel(key) {
+    return key === '__none__' ? '无需认证' : key;
+}
+
+function apiMatchesFilter(tool) {
+    const { createdStart, createdEnd, lastStart, lastEnd } = apiTimeRange;
+    return (apiFilter === 'all' || apiCategoryKey(tool) === apiFilter)
+        && inTimeRange(tool.createdAt, createdStart, createdEnd)
+        && inTimeRange(tool.lastRunAt, lastStart, lastEnd);
+}
+
+function apiSummaryCard(label, count, value) {
+    return categoryCard(label, count, value, apiFilter, openApiPanel);
+}
+
+function apiPlaceholderCard(text) {
+    return categoryPlaceholderCard(text);
+}
+
+/* 同时刷新侧栏与抽屉里的类别卡片，保持高亮状态一致 */
+function renderApiCards() {
+    const categories = new Map();
+    for (const tool of apiCache) {
+        const key = apiCategoryKey(tool);
+        categories.set(key, (categories.get(key) || 0) + 1);
+    }
+    const items = [['全部', apiCache.length, 'all']];
+    for (const key of CATEGORY_KEYS) {
+        items.push([apiCategoryLabel(key), categories.get(key) || 0, key]);
+    }
+    for (const id of ['api-side-cards', 'api-panel-cards']) {
+        const container = $(id);
+        if (!container) continue;
+        container.replaceChildren(...items.map(([label, count, value]) => apiSummaryCard(label, count, value)));
+    }
+}
+
+function renderApiPanel() {
+    const list = $('api-panel-list');
+    if (!list) return;
+    const categoryCount = new Set(apiCache.map(apiCategoryKey)).size;
+    $('api-panel-summary').textContent = apiCache.length
+        ? `共 ${apiCache.length} 个 API · ${categoryCount} 个类别`
+        : '暂无本地 API';
+    if (!apiCache.length) {
+        setPanelFilterHint('api-filter-hint', '');
+        list.replaceChildren(toolItem('暂无本地 API 工具', true));
+        return;
+    }
+    const tools = apiCache.filter(apiMatchesFilter);
+    const rangeActive = Object.values(apiTimeRange).some(value => value != null);
+    setPanelFilterHint('api-filter-hint',
+        tools.length === apiCache.length && !rangeActive && apiFilter === 'all'
+            ? ''
+            : `筛选结果：${tools.length} / ${apiCache.length} 个 API`);
+    list.replaceChildren(...(tools.length
+        ? tools.map(apiRow)
+        : [toolItem('没有符合条件的本地 API', true)]));
+}
+
+/* 应用本地 API 抽屉的时间段筛选 */
+function applyApiFilters() {
+    const range = readPanelTimeRange('api', 'api-filter-hint');
+    if (!range) return false;
+    apiTimeRange = range;
+    renderApiPanel();
+    return true;
+}
+
+/* 打开本地 API 抽屉；传入类别卡片对应的筛选值 */
+function openApiPanel(filter = 'all') {
+    apiFilter = filter;
+    clearPanelTimeFields('api');
+    apiTimeRange = { createdStart: null, createdEnd: null, lastStart: null, lastEnd: null };
+    setPanelFilterHint('api-filter-hint', '');
+    renderApiCards();
+    renderApiPanel();
+    $('api-panel').showModal();
+    loadApiTools();
+}
+
 function apiRow(tool) {
     const item = document.createElement('li');
     item.className = 'mcp-row';
@@ -830,24 +1114,24 @@ function apiRow(tool) {
     line.className = 'mcp-line api-line';
     line.append(meta, actions);
 
-    item.append(title, detail, paramList, line);
+    item.append(title, detail, runMetaLine(tool, '该 API 尚未被调用'), paramList, line);
     return item;
 }
 
 async function loadApiTools() {
-    const list = $('api-list');
     try {
         const response = await fetch('/api/local-tools');
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const tools = await response.json();
-        if (!tools.length) {
-            list.replaceChildren(toolItem('暂无本地 API 工具', true));
-            return;
-        }
-        list.replaceChildren(...tools.map(apiRow));
+        apiCache = await response.json();
+        renderApiCards();
+        renderApiPanel();
     } catch (error) {
         console.error('本地 API 列表加载失败', error);
-        list.replaceChildren(toolItem(`本地 API 加载失败：${error.message}`, true));
+        apiCache = [];
+        $('api-side-cards').replaceChildren(apiPlaceholderCard('加载失败'));
+        $('api-panel-cards').replaceChildren();
+        $('api-panel-summary').textContent = '本地 API 加载失败';
+        $('api-panel-list').replaceChildren(toolItem(`本地 API 加载失败：${error.message}`, true));
     }
 }
 
@@ -936,6 +1220,893 @@ async function deleteApiTool(tool) {
         console.error('删除 API 工具失败', error);
         setStatus(`删除 API 工具失败：${error.message}`, true);
     }
+}
+
+/* ==================== 定时任务管理 ==================== */
+
+const TASK_STATUS_LABEL = { RUNNING: '执行中', SUCCESS: '成功', FAILED: '失败' };
+
+function formatTaskTime(value, withSeconds = false) {
+    if (!value) return '—';
+    const date = new Date(String(value).replace(' ', 'T'));
+    if (Number.isNaN(date.getTime())) return value;
+    return date.toLocaleString('zh-CN', withSeconds
+        ? {
+            month: '2-digit', day: '2-digit', hour: '2-digit',
+            minute: '2-digit', second: '2-digit', hour12: false
+        }
+        : { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function taskStatusText(status) {
+    return TASK_STATUS_LABEL[status] || status || '未执行';
+}
+
+/* MCP / 本地 API 最近执行状态 */
+const RUN_STATUS_LABEL = { SUCCESS: '成功', ERROR: '失败', DENIED: '已拒绝', INTERRUPTED: '已中断' };
+
+function runStatusText(status) {
+    return RUN_STATUS_LABEL[status] || status || '未执行';
+}
+
+/* 列表中的「最近执行」信息行：时间、状态与结果摘要 */
+function runMetaLine(entity, emptyText = '尚未执行') {
+    const wrap = document.createElement('div');
+    wrap.className = 'run-meta';
+    if (!entity.lastRunAt) {
+        wrap.classList.add('empty');
+        wrap.textContent = emptyText;
+        return wrap;
+    }
+    const time = document.createElement('span');
+    time.className = 'run-time';
+    time.textContent = `最近执行 ${formatTaskTime(entity.lastRunAt, true)}`;
+    const status = document.createElement('span');
+    status.className = `run-status ${String(entity.lastStatus || '').toLowerCase()}`;
+    status.textContent = runStatusText(entity.lastStatus);
+    wrap.append(time, status);
+    if (entity.lastMessage) {
+        const message = document.createElement('span');
+        message.className = 'run-message';
+        message.textContent = entity.lastMessage;
+        message.title = entity.lastMessage;
+        wrap.append(message);
+    }
+    return wrap;
+}
+
+function taskScheduleText(task) {
+    return task.scheduleText || task.cron || '未设置';
+}
+
+function taskTargetText(task) {
+    const type = task.targetType === 'TOOL' ? '工具' : '处理器';
+    return `[${type}] ${task.handler || ''}`;
+}
+
+function taskRow(task) {
+    const item = document.createElement('li');
+    item.className = 'mcp-row';
+
+    const title = document.createElement('div');
+    title.className = 'mcp-title';
+    const name = document.createElement('span');
+    name.className = 'mcp-name';
+    name.textContent = task.name;
+    name.title = task.name;
+    const schedule = document.createElement('span');
+    schedule.className = 'mcp-transport';
+    schedule.textContent = taskScheduleText(task);
+    schedule.title = `执行时间：${taskScheduleText(task)} · cron：${task.cron || '—'} · 时区：${task.zone || 'Asia/Shanghai'}`;
+    const state = document.createElement('span');
+    state.className = `mcp-state ${task.enabled ? 'on' : 'off'}`;
+    state.textContent = task.enabled ? '启用' : '停用';
+    title.append(name, schedule, state);
+
+    const targetLine = document.createElement('div');
+    targetLine.className = 'mcp-line';
+    const target = document.createElement('span');
+    target.className = 'mcp-detail';
+    target.textContent = `${taskTargetText(task)} · ${task.purpose || '未填写用途'}`;
+    target.title = target.textContent;
+    targetLine.appendChild(target);
+
+    const metaLine = document.createElement('div');
+    metaLine.className = 'mcp-line';
+    const next = document.createElement('span');
+    next.className = 'mcp-meta';
+    const notify = task.targetType === 'TOOL'
+        ? `任务会话 task-${task.id}`
+        : task.notifySessionId
+            ? `推送 ${task.notifyUserId || '默认用户'} / ${String(task.notifySessionId).slice(0, 8)}`
+            : '不推送';
+    next.textContent = task.enabled
+        ? `${notify} · ${task.nextRunAt ? `下次 ${formatTaskTime(task.nextRunAt)}` : '待排期'}`
+        : `已停用 · ${notify}`;
+    metaLine.appendChild(next);
+
+    const lastLine = document.createElement('div');
+    lastLine.className = 'mcp-line';
+    const last = document.createElement('span');
+    last.className = 'mcp-detail';
+    const time = task.lastRunAt ? ` · ${formatTaskTime(task.lastRunAt, true)}` : '';
+    const message = task.lastMessage ? ` · ${task.lastMessage}` : '';
+    last.textContent = `最近：${taskStatusText(task.lastStatus)}${time}${message}`;
+    last.title = last.textContent;
+    lastLine.appendChild(last);
+
+    const actions = document.createElement('div');
+    actions.className = 'mcp-row-actions';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'mcp-toggle';
+    toggle.textContent = task.enabled ? '停用' : '启用';
+    toggle.onclick = () => toggleTask(task);
+    const run = document.createElement('button');
+    run.type = 'button';
+    run.className = 'mcp-toggle';
+    run.textContent = '立即执行';
+    run.onclick = () => runTask(task);
+    const logs = document.createElement('button');
+    logs.type = 'button';
+    logs.className = 'mcp-edit';
+    logs.textContent = '日志';
+    logs.onclick = () => openTaskLogs(task);
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.className = 'mcp-edit';
+    edit.textContent = '编辑';
+    edit.onclick = () => openTaskDialog(task);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'mcp-delete';
+    remove.textContent = '删除';
+    remove.title = '删除此定时任务及其执行日志';
+    remove.onclick = () => deleteTask(task);
+    actions.append(toggle, run, logs, edit, remove);
+
+    item.append(title, targetLine, metaLine, lastLine, actions);
+    return item;
+}
+
+function renderTaskSummary(tasks) {
+    const countByFrequency = frequency => tasks.filter(
+        task => String(task.frequency || '').toUpperCase() === frequency).length;
+    const daily = countByFrequency('DAILY');
+    const weekly = countByFrequency('WEEKLY');
+    const monthly = countByFrequency('MONTHLY');
+    $('task-side-total').textContent = tasks.length;
+    $('task-side-daily').textContent = daily;
+    $('task-side-weekly').textContent = weekly;
+    $('task-side-monthly').textContent = monthly;
+    $('task-count-total').textContent = tasks.length;
+    $('task-count-daily').textContent = daily;
+    $('task-count-weekly').textContent = weekly;
+    $('task-count-monthly').textContent = monthly;
+    $('task-panel-summary').textContent = tasks.length
+        ? `共 ${tasks.length} 个任务 · 每日 ${daily} · 每周 ${weekly} · 每月 ${monthly}`
+        : '暂无定时任务';
+}
+
+/* 定时任务筛选状态：频率卡片 + 创建时间段 + 最近执行时间段 */
+let taskCache = [];
+let taskFilter = 'all';
+let taskTimeRange = { createdStart: null, createdEnd: null, lastStart: null, lastEnd: null };
+
+function pad2(value) {
+    return String(value).padStart(2, '0');
+}
+
+/* ===== 时间选择控件：日期输入 + 时/分/秒下拉 ===== */
+
+function fillTimeSelect(select, max) {
+    const options = [];
+    for (let index = 0; index <= max; index += 1) {
+        const option = document.createElement('option');
+        option.value = String(index);
+        option.textContent = pad2(index);
+        options.push(option);
+    }
+    select.replaceChildren(...options);
+    select.value = '0';
+}
+
+/* 把一个 .datetime-field 容器渲染为日期输入与时分秒下拉 */
+function setupDateTimeField(container) {
+    const id = container.dataset.datetime;
+    const date = document.createElement('input');
+    date.type = 'date';
+    date.className = 'datetime-date';
+    date.id = `${id}-date`;
+    date.setAttribute('aria-label', '日期');
+    const colon = () => {
+        const span = document.createElement('span');
+        span.className = 'datetime-colon';
+        span.textContent = ':';
+        return span;
+    };
+    const createSelect = (suffix, label, max) => {
+        const select = document.createElement('select');
+        select.className = 'datetime-select';
+        select.id = `${id}-${suffix}`;
+        select.setAttribute('aria-label', label);
+        fillTimeSelect(select, max);
+        select.onchange = () => container.classList.add('filled');
+        return select;
+    };
+    container.replaceChildren(
+        date, colon(),
+        createSelect('hour', '时', 23), colon(),
+        createSelect('minute', '分', 59), colon(),
+        createSelect('second', '秒', 59));
+    date.oninput = () => container.classList.toggle('filled', Boolean(date.value));
+    date.onkeydown = event => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        if (container.closest('.task-log-range')) {
+            refreshTaskLogs();
+        } else if (id.startsWith('mcp-filter-')) {
+            applyMcpFilters();
+        } else if (id.startsWith('api-filter-')) {
+            applyApiFilters();
+        } else {
+            applyTaskFilters();
+        }
+    };
+}
+
+function setupDateTimeFields() {
+    for (const container of document.querySelectorAll('.datetime-field[data-datetime]')) {
+        setupDateTimeField(container);
+    }
+}
+
+/* 读取时间控件，返回 yyyy-MM-ddTHH:mm:ss；未选日期返回空串 */
+function dateTimeFieldValue(id) {
+    const date = $(`${id}-date`);
+    if (!date || !date.value) return '';
+    const hour = $(`${id}-hour`).value;
+    const minute = $(`${id}-minute`).value;
+    const second = $(`${id}-second`).value;
+    return `${date.value}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}`;
+}
+
+/* 回填时间控件；value 为空或不合法时清空日期并复位时分秒 */
+function setDateTimeFieldValue(id, value) {
+    const date = $(`${id}-date`);
+    if (!date) return;
+    const match = /^(\d{4}-\d{2}-\d{2})(?:[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/
+        .exec(String(value || '').trim());
+    if (!match) {
+        date.value = '';
+        $(`${id}-hour`).value = '0';
+        $(`${id}-minute`).value = '0';
+        $(`${id}-second`).value = '0';
+        date.closest('.datetime-field')?.classList.remove('filled');
+        return;
+    }
+    date.value = match[1];
+    $(`${id}-hour`).value = String(Number(match[2] || 0));
+    $(`${id}-minute`).value = String(Number(match[3] || 0));
+    $(`${id}-second`).value = String(Number(match[4] || 0));
+    date.closest('.datetime-field')?.classList.add('filled');
+}
+
+function syncTaskFilterCards() {
+    for (const card of document.querySelectorAll('[data-task-filter]')) {
+        card.classList.toggle('active', card.dataset.taskFilter === taskFilter);
+    }
+}
+
+function setTaskFilterHint(text, error = false) {
+    const hint = $('task-filter-hint');
+    hint.hidden = !text;
+    hint.textContent = text || '';
+    hint.classList.toggle('error', error);
+}
+
+function setPanelFilterHint(hintId, text, error = false) {
+    const hint = $(hintId);
+    if (!hint) return;
+    hint.hidden = !text;
+    hint.textContent = text || '';
+    hint.classList.toggle('error', error);
+}
+
+/* 清空 MCP / 本地 API 抽屉的时间段控件 */
+function clearPanelTimeFields(prefix) {
+    for (const suffix of ['created-start', 'created-end', 'last-start', 'last-end']) {
+        setDateTimeFieldValue(`${prefix}-filter-${suffix}`, '');
+    }
+}
+
+/* 读取 MCP / 本地 API 抽屉的时间段控件，区间非法时返回 null */
+function readPanelTimeRange(prefix, hintId) {
+    const createdStartText = dateTimeFieldValue(`${prefix}-filter-created-start`);
+    const createdEndText = dateTimeFieldValue(`${prefix}-filter-created-end`);
+    const lastStartText = dateTimeFieldValue(`${prefix}-filter-last-start`);
+    const lastEndText = dateTimeFieldValue(`${prefix}-filter-last-end`);
+    if (createdStartText && createdEndText && createdStartText > createdEndText) {
+        setPanelFilterHint(hintId, '创建时间段：开始时间不能晚于结束时间', true);
+        return null;
+    }
+    if (lastStartText && lastEndText && lastStartText > lastEndText) {
+        setPanelFilterHint(hintId, '最近执行时间段：开始时间不能晚于结束时间', true);
+        return null;
+    }
+    const toMillis = text => (text ? new Date(text).getTime() : null);
+    setPanelFilterHint(hintId, '');
+    return {
+        createdStart: toMillis(createdStartText),
+        createdEnd: toMillis(createdEndText),
+        lastStart: toMillis(lastStartText),
+        lastEnd: toMillis(lastEndText)
+    };
+}
+
+/* 判断时间是否落在闭区间内；未设置区间时始终匹配 */
+function inTimeRange(value, start, end) {
+    if (start == null && end == null) return true;
+    if (!value) return false;
+    const time = new Date(value).getTime();
+    if (Number.isNaN(time)) return false;
+    if (start != null && time < start) return false;
+    if (end != null && time > end) return false;
+    return true;
+}
+
+function taskMatchesFilters(task) {
+    if (taskFilter !== 'all'
+        && String(task.frequency || '').toUpperCase() !== taskFilter.toUpperCase()) {
+        return false;
+    }
+    const { createdStart, createdEnd, lastStart, lastEnd } = taskTimeRange;
+    return inTimeRange(task.createdAt, createdStart, createdEnd)
+        && inTimeRange(task.lastRunAt, lastStart, lastEnd);
+}
+
+/* 按频率卡片与时间段重新渲染任务列表 */
+function renderTaskList() {
+    const list = $('task-list');
+    if (!taskCache.length) {
+        list.replaceChildren(toolItem('暂无定时任务', true));
+        return;
+    }
+    const tasks = taskCache.filter(taskMatchesFilters);
+    list.replaceChildren(...(tasks.length
+        ? tasks.map(taskRow)
+        : [toolItem('没有符合条件的任务', true)]));
+    const rangeActive = Object.values(taskTimeRange).some(value => value != null);
+    setTaskFilterHint(rangeActive ? `筛选结果：${tasks.length} / ${taskCache.length} 个任务` : '');
+}
+
+/* 读取时间段控件并校验，返回是否成功应用 */
+function applyTaskFilters() {
+    const createdStartText = dateTimeFieldValue('task-filter-created-start');
+    const createdEndText = dateTimeFieldValue('task-filter-created-end');
+    const lastStartText = dateTimeFieldValue('task-filter-last-start');
+    const lastEndText = dateTimeFieldValue('task-filter-last-end');
+    if (createdStartText && createdEndText && createdStartText > createdEndText) {
+        setTaskFilterHint('创建时间段：开始时间不能晚于结束时间', true);
+        return false;
+    }
+    if (lastStartText && lastEndText && lastStartText > lastEndText) {
+        setTaskFilterHint('最近执行时间段：开始时间不能晚于结束时间', true);
+        return false;
+    }
+    const toMillis = text => (text ? new Date(text).getTime() : null);
+    taskTimeRange = {
+        createdStart: toMillis(createdStartText),
+        createdEnd: toMillis(createdEndText),
+        lastStart: toMillis(lastStartText),
+        lastEnd: toMillis(lastEndText)
+    };
+    setTaskFilterHint('');
+    renderTaskList();
+    return true;
+}
+
+/* 打开任务抽屉；点击统计卡片时传入对应频率筛选 */
+function openTaskPanel(filter = 'all', resetTime = true) {
+    taskFilter = filter;
+    if (resetTime) {
+        for (const id of ['task-filter-created-start', 'task-filter-created-end',
+            'task-filter-last-start', 'task-filter-last-end']) {
+            setDateTimeFieldValue(id, '');
+        }
+        taskTimeRange = { createdStart: null, createdEnd: null, lastStart: null, lastEnd: null };
+        setTaskFilterHint('');
+    }
+    syncTaskFilterCards();
+    $('task-panel').showModal();
+    loadTasks();
+}
+
+async function loadTasks() {
+    const list = $('task-list');
+    try {
+        const response = await fetch('/api/scheduled-tasks');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const tasks = await response.json();
+        taskCache = tasks;
+        renderTaskSummary(tasks);
+        renderTaskList();
+    } catch (error) {
+        console.error('定时任务列表加载失败', error);
+        list.replaceChildren(toolItem(`定时任务加载失败：${error.message}`, true));
+    }
+}
+
+let editingTaskId = null;
+
+const taskTargets = { loaded: false, handlers: {}, tools: [] };
+
+async function loadTaskTargets(force = false) {
+    if (taskTargets.loaded && !force) return taskTargets;
+    try {
+        const response = await fetch('/api/scheduled-tasks/targets');
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        taskTargets.loaded = true;
+        taskTargets.handlers = data.handlers || {};
+        taskTargets.tools = Array.isArray(data.tools) ? data.tools : [];
+    } catch (error) {
+        console.error('执行目标加载失败', error);
+    }
+    return taskTargets;
+}
+
+function briefText(value, maxLength = 22) {
+    const text = String(value || '').replace(/\s+/g, ' ').trim();
+    if (!text) return '';
+    return text.length > maxLength ? `${text.slice(0, maxLength)}…` : text;
+}
+
+function toolSourceName(sourceType) {
+    if (sourceType === 'mcp') return 'MCP';
+    if (sourceType === 'localApi') return '本地 API';
+    return '业务工具';
+}
+
+function taskTargetDescription(type, name) {
+    if (!name) return '';
+    if (type === 'HANDLER') return taskTargets.handlers[name] || '';
+    const tool = taskTargets.tools.find(item => item.name === name);
+    return tool ? (tool.description || '') : '';
+}
+
+function renderTaskTargetOptions(selected) {
+    const type = $('task-target-type').value;
+    const select = $('task-target');
+    select.replaceChildren();
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = '请选择';
+    select.appendChild(placeholder);
+    if (type === 'HANDLER') {
+        for (const [name, description] of Object.entries(taskTargets.handlers)) {
+            const option = document.createElement('option');
+            option.value = name;
+            option.title = description || name;
+            const brief = briefText(description);
+            option.textContent = brief ? `${name} · ${brief}` : name;
+            select.appendChild(option);
+        }
+    } else {
+        const groups = [
+            { key: 'mcp', label: 'MCP 工具' },
+            { key: 'localApi', label: '本地 API' },
+            { key: 'business', label: '业务工具' }
+        ];
+        for (const group of groups) {
+            const tools = taskTargets.tools
+                .filter(tool => (tool.sourceType || 'business') === group.key)
+                .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+            if (!tools.length) continue;
+            const optgroup = document.createElement('optgroup');
+            optgroup.label = group.label;
+            for (const tool of tools) {
+                const option = document.createElement('option');
+                option.value = tool.name;
+                option.title = tool.description || tool.name;
+                const brief = briefText(tool.description, 20);
+                option.textContent = brief ? `${tool.name} · ${brief}` : tool.name;
+                optgroup.appendChild(option);
+            }
+            select.appendChild(optgroup);
+        }
+    }
+    if (selected && [...select.options].some(item => item.value === selected)) {
+        select.value = selected;
+    }
+    updateTaskTargetDescription();
+}
+
+function updateTaskTargetDescription() {
+    const type = $('task-target-type').value;
+    const name = $('task-target').value;
+    const description = taskTargetDescription(type, name);
+    const tool = type === 'TOOL' && name
+        ? taskTargets.tools.find(item => item.name === name)
+        : null;
+    const badge = $('task-target-source');
+    if (type === 'HANDLER') {
+        badge.textContent = name ? '内置处理器' : '处理器';
+    } else {
+        badge.textContent = tool ? toolSourceName(tool.sourceType) : '工具';
+    }
+    const text = $('task-target-text');
+    text.textContent = description || '选择工具或处理器后显示说明';
+    text.title = description || '';
+    // 工具任务的结果统一写入任务会话 task-<id>-<任务名>，无需选择推送会话
+    const toolTask = type === 'TOOL';
+    $('task-notify-row').hidden = toolTask;
+    $('task-notify-hint').textContent = toolTask
+        ? '工具任务的结果统一写入该任务自己的会话 task-<任务ID>-<任务名>，无需选择推送会话。'
+        : '任务结果会写入当前登录用户的所选会话并实时推送；选择「不推送」则只执行并记录日志。';
+}
+
+function fillNotifySessionOptions(task) {
+    const select = $('task-notify-session');
+    select.replaceChildren();
+    const add = (value, text) => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = text;
+        select.appendChild(option);
+    };
+    add('__current__', `当前会话（${sessionId.slice(0, 8)}）`);
+    add('__new__', '新建会话');
+    add('__none__', '不推送');
+    for (const conversation of sessions) {
+        if (conversation.sessionId === sessionId) continue;
+        add(conversation.sessionId,
+            `${conversation.title || '未命名'} · ${conversation.sessionId.slice(0, 8)}`);
+    }
+    const notifySessionId = task ? (task.notifySessionId || '') : '';
+    if (!task) {
+        select.value = '__current__';
+    } else if (!notifySessionId) {
+        select.value = '__none__';
+    } else if (notifySessionId === sessionId) {
+        select.value = '__current__';
+    } else {
+        if (!sessions.some(item => item.sessionId === notifySessionId)) {
+            add(notifySessionId, `已推送会话 · ${notifySessionId.slice(0, 8)}`);
+        }
+        select.value = notifySessionId;
+    }
+}
+
+function updateTaskScheduleRows() {
+    const frequency = $('task-frequency').value;
+    const intervalUnit = $('task-interval-unit').value;
+    const timeVisible = frequency === 'DAILY' || frequency === 'WEEKLY' || frequency === 'MONTHLY';
+    $('task-hour-row').hidden = !timeVisible;
+    $('task-minute-row').hidden = !timeVisible;
+    $('task-weekday-row').hidden = frequency !== 'WEEKLY';
+    $('task-day-row').hidden = frequency !== 'MONTHLY';
+    $('task-interval-row').hidden = frequency === 'CUSTOM' || intervalUnit === 'NONE';
+    $('task-cron-row').hidden = frequency !== 'CUSTOM';
+    $('task-interval-label').textContent =
+        intervalUnit === 'HOURS' ? '间隔（小时）' : '间隔（分钟）';
+    const intervalInput = $('task-interval');
+    intervalInput.max = intervalUnit === 'HOURS' ? '23' : '59';
+    if (Number(intervalInput.value) > Number(intervalInput.max)) {
+        intervalInput.value = intervalInput.max;
+    }
+    updateTaskSchedulePreview();
+}
+
+function buildCronPreview() {
+    const frequency = $('task-frequency').value;
+    const intervalUnit = $('task-interval-unit').value;
+    const minute = Number($('task-minute').value);
+    const hour = Number($('task-hour').value);
+    let minuteField = String(minute);
+    let hourField = String(hour);
+    if (frequency !== 'CUSTOM' && intervalUnit === 'MINUTES') {
+        // 分钟间隔按整点对齐，保证每 N 分钟连续执行
+        minuteField = `*/${Number($('task-interval').value)}`;
+        hourField = `${hour}-23`;
+    } else if (frequency !== 'CUSTOM' && intervalUnit === 'HOURS') {
+        hourField = `${hour}-23/${Number($('task-interval').value)}`;
+    }
+    switch (frequency) {
+        case 'DAILY':
+            return `0 ${minuteField} ${hourField} * * *`;
+        case 'WEEKLY':
+            return `0 ${minuteField} ${hourField} * * ${Number($('task-weekday').value)}`;
+        case 'MONTHLY':
+            return `0 ${minuteField} ${hourField} ${Number($('task-day-of-month').value)} * *`;
+        default:
+            return $('task-cron').value.trim();
+    }
+}
+
+function taskSchedulePreviewText(frequency) {
+    const pad = value => String(value).padStart(2, '0');
+    const hour = pad(Number($('task-hour').value));
+    const minuteAligned = $('task-interval-unit').value === 'MINUTES';
+    const minute = minuteAligned ? '00' : pad(Number($('task-minute').value));
+    switch (frequency) {
+        case 'DAILY':
+            return `每日 ${hour}:${minute}`;
+        case 'WEEKLY': {
+            const label = $('task-weekday').selectedOptions[0]?.textContent || '每周';
+            return `${label} ${hour}:${minute}`;
+        }
+        case 'MONTHLY':
+            return `每月 ${Number($('task-day-of-month').value)} 日 ${hour}:${minute}`;
+        default:
+            return '自定义 cron';
+    }
+}
+
+function updateTaskSchedulePreview() {
+    const frequency = $('task-frequency').value;
+    const preview = $('task-schedule-preview');
+    if (frequency === 'CUSTOM') {
+        const cron = $('task-cron').value.trim();
+        preview.textContent = cron ? `cron：${cron}` : '请填写 cron 表达式';
+        return;
+    }
+    const intervalUnit = $('task-interval-unit').value;
+    let text = taskSchedulePreviewText(frequency);
+    if (intervalUnit !== 'NONE') {
+        const unit = intervalUnit === 'HOURS' ? '小时' : '分钟';
+        text += ` 起每隔 ${Number($('task-interval').value)} ${unit}（至 23:59）`;
+    }
+    preview.textContent = `执行时间：${text}（cron：${buildCronPreview()}）`;
+}
+
+async function openTaskDialog(task) {
+    $('task-form').reset();
+    $('task-error').hidden = true;
+    $('task-error').textContent = '';
+    editingTaskId = task && task.id != null ? task.id : null;
+    $('task-dialog-title').textContent = task ? '编辑定时任务' : '添加定时任务';
+    $('task-submit').textContent = task ? '保存修改' : '保存';
+    $('task-name').value = task ? (task.name || '') : '';
+    $('task-purpose').value = task ? (task.purpose || '') : '';
+    $('task-params').value = task && task.params ? task.params : '';
+    $('task-hour').value = String(task && task.hour != null ? task.hour : 8);
+    $('task-minute').value = String(task && task.minute != null ? task.minute : 0);
+    $('task-weekday').value = task && task.weekday != null ? String(task.weekday) : '1';
+    $('task-day-of-month').value = task && task.dayOfMonth != null ? task.dayOfMonth : 1;
+    $('task-interval').value = task && task.interval != null ? task.interval : 30;
+    $('task-frequency').value = task && ['DAILY', 'WEEKLY', 'MONTHLY', 'CUSTOM'].includes(task.frequency)
+        ? task.frequency
+        : 'DAILY';
+    $('task-interval-unit').value = task && task.intervalUnit ? task.intervalUnit : 'NONE';
+    $('task-cron').value = task && task.cron ? task.cron : '';
+    $('task-enabled').checked = !task || task.enabled !== false;
+    $('task-target-type').value =
+        task && task.targetType === 'HANDLER' ? 'HANDLER' : 'TOOL';
+    fillNotifySessionOptions(task);
+    $('task-dialog').showModal();
+
+    await loadTaskTargets();
+    renderTaskTargetOptions(task ? task.handler : '');
+    updateTaskTargetDescription();
+    updateTaskScheduleRows();
+}
+
+async function submitTask(event) {
+    event.preventDefault();
+    const errorBox = $('task-error');
+    errorBox.hidden = true;
+    const frequency = $('task-frequency').value;
+    const intervalUnit = $('task-interval-unit').value;
+    const params = $('task-params').value.trim();
+    if (params) {
+        try {
+            const parsed = JSON.parse(params);
+            if ($('task-target-type').value === 'TOOL'
+                && (parsed === null || Array.isArray(parsed) || typeof parsed !== 'object')) {
+                throw new Error('工具参数必须是 JSON 对象');
+            }
+        } catch (error) {
+            errorBox.textContent = `参数不是合法的 JSON：${error.message}`;
+            errorBox.hidden = false;
+            return;
+        }
+    }
+    const isToolTask = $('task-target-type').value === 'TOOL';
+    const notifyChoice = $('task-notify-session').value;
+    let notifySessionId = null;
+    // 工具任务固定写入任务会话，仅处理器任务需要单独选择推送会话
+    if (!isToolTask) {
+        if (notifyChoice === '__current__') {
+            notifySessionId = sessionId;
+        } else if (notifyChoice === '__new__') {
+            notifySessionId = crypto.randomUUID();
+        } else if (notifyChoice !== '__none__') {
+            notifySessionId = notifyChoice;
+        }
+    }
+    const payload = {
+        name: $('task-name').value.trim(),
+        targetType: $('task-target-type').value,
+        handler: $('task-target').value,
+        purpose: $('task-purpose').value.trim(),
+        params: params || null,
+        frequency,
+        intervalUnit: frequency === 'CUSTOM' ? 'NONE' : intervalUnit,
+        cron: frequency === 'CUSTOM' ? $('task-cron').value.trim() : null,
+        zone: 'Asia/Shanghai',
+        notifyUserId: userId,
+        notifySessionId,
+        enabled: $('task-enabled').checked
+    };
+    if (!payload.handler) {
+        errorBox.textContent = '请选择要执行的工具或处理器';
+        errorBox.hidden = false;
+        return;
+    }
+    if (!payload.purpose) {
+        errorBox.textContent = '请填写用途说明，说明该任务要完成什么';
+        errorBox.hidden = false;
+        return;
+    }
+    if (frequency === 'DAILY' || frequency === 'WEEKLY' || frequency === 'MONTHLY') {
+        payload.hour = Number($('task-hour').value);
+        payload.minute = Number($('task-minute').value);
+    }
+    if (frequency === 'WEEKLY') {
+        payload.weekday = Number($('task-weekday').value);
+    }
+    if (frequency === 'MONTHLY') {
+        payload.dayOfMonth = Number($('task-day-of-month').value);
+    }
+    if (frequency !== 'CUSTOM' && intervalUnit !== 'NONE') {
+        payload.interval = Number($('task-interval').value);
+    }
+    if (frequency === 'CUSTOM' && !payload.cron) {
+        errorBox.textContent = '请填写 cron 表达式';
+        errorBox.hidden = false;
+        return;
+    }
+
+    $('task-submit').disabled = true;
+    const editing = editingTaskId !== null;
+    try {
+        const response = await fetch(editing ? `/api/scheduled-tasks/${editingTaskId}` : '/api/scheduled-tasks', {
+            method: editing ? 'PUT' : 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        $('task-dialog').close();
+        editingTaskId = null;
+        await loadTasks();
+        setStatus(editing ? `任务 ${payload.name} 已更新` : `任务 ${payload.name} 已添加`);
+    } catch (error) {
+        errorBox.textContent = `${editing ? '更新' : '添加'}失败：${error.message}`;
+        errorBox.hidden = false;
+    } finally {
+        $('task-submit').disabled = false;
+    }
+}
+
+async function deleteTask(task) {
+    if (!confirm(`是否删除定时任务“${task.name}”及其执行日志？`)) return;
+    try {
+        const response = await fetch(`/api/scheduled-tasks/${task.id}`, { method: 'DELETE' });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        await loadTasks();
+        setStatus(`定时任务 ${task.name} 已删除`);
+    } catch (error) {
+        console.error('删除定时任务失败', error);
+        setStatus(`删除定时任务失败：${error.message}`, true);
+    }
+}
+
+async function toggleTask(task) {
+    const action = task.enabled ? 'disable' : 'enable';
+    try {
+        const response = await fetch(`/api/scheduled-tasks/${task.id}/${action}`, { method: 'POST' });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        await loadTasks();
+        setStatus(`任务 ${task.name} 已${task.enabled ? '停用' : '启用'}`);
+    } catch (error) {
+        console.error('切换定时任务状态失败', error);
+        setStatus(`切换任务状态失败：${error.message}`, true);
+    }
+}
+
+async function runTask(task) {
+    try {
+        const response = await fetch(`/api/scheduled-tasks/${task.id}/run`, { method: 'POST' });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        setStatus(`任务 ${task.name} 已提交执行`);
+        setTimeout(loadTasks, 1200);
+    } catch (error) {
+        console.error('立即执行定时任务失败', error);
+        setStatus(`立即执行失败：${error.message}`, true);
+    }
+}
+
+let taskLogTaskId = null;
+
+function taskLogPlaceholder(text) {
+    const item = document.createElement('p');
+    item.className = 'placeholder';
+    item.textContent = text;
+    return item;
+}
+
+function taskLogRow(log) {
+    // 使用 details 支持展开/收起，标题展示开始时间、结束时间与状态
+    const row = document.createElement('details');
+    const statusClass = String(log.status || '').toLowerCase();
+    row.className = `task-log-row ${statusClass}`;
+    const head = document.createElement('summary');
+    head.className = 'task-log-head';
+    const started = formatTaskTime(log.startedAt, true);
+    const finished = log.finishedAt ? formatTaskTime(log.finishedAt, true) : '进行中';
+    const title = document.createElement('span');
+    title.className = 'task-log-title';
+    title.textContent = `${started} → ${finished} · ${taskStatusText(log.status)}`;
+    head.append(title);
+    const message = document.createElement('div');
+    message.className = 'task-log-message';
+    // 日志内容按 Markdown 渲染，表格、列表与代码块更易读
+    mdSet(message, log.message || '（无输出）');
+    row.append(head, message);
+    return row;
+}
+
+async function refreshTaskLogs() {
+    const list = $('task-log-list');
+    if (taskLogTaskId == null) {
+        list.replaceChildren(taskLogPlaceholder('请选择任务'));
+        return;
+    }
+    const start = dateTimeFieldValue('task-log-start');
+    const end = dateTimeFieldValue('task-log-end');
+    try {
+        const params = new URLSearchParams({ limit: '200' });
+        if (start) params.set('start', start);
+        if (end) params.set('end', end);
+        const response = await fetch(
+            `/api/scheduled-tasks/${taskLogTaskId}/logs?${params.toString()}`);
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `HTTP ${response.status}`);
+        }
+        const logs = await response.json();
+        if (!logs.length) {
+            list.replaceChildren(taskLogPlaceholder('该时间段内暂无执行日志'));
+            return;
+        }
+        list.replaceChildren(...logs.map(taskLogRow));
+    } catch (error) {
+        console.error('任务日志加载失败', error);
+        list.replaceChildren(taskLogPlaceholder(`日志加载失败：${error.message}`));
+    }
+}
+
+function openTaskLogs(task) {
+    taskLogTaskId = task.id;
+    $('task-log-title').textContent = `执行日志 · ${task.name}`;
+    setDateTimeFieldValue('task-log-start', '');
+    setDateTimeFieldValue('task-log-end', '');
+    $('task-log-list').replaceChildren(taskLogPlaceholder('加载中…'));
+    $('task-log-dialog').showModal();
+    refreshTaskLogs();
 }
 
 /* ==================== 管理 Token ==================== */
@@ -1133,17 +2304,77 @@ $('auth-add').onclick = () => showAuthForm('new', null);
 $('auth-cancel').onclick = showAuthList;
 $('auth-form').onsubmit = submitAuth;
 
-$('mcp-add').onclick = () => openMcpDialog(null);
+$('mcp-manage').onclick = () => openMcpPanel('all');
+$('mcp-panel-close').onclick = () => $('mcp-panel').close();
+$('mcp-panel-add').onclick = () => openMcpDialog(null);
 $('mcp-cancel').onclick = () => $('mcp-dialog').close();
 $('mcp-transport').onchange = syncMcpFields;
 $('mcp-form').onsubmit = submitMcp;
 
-$('api-add').onclick = () => openApiDialog(null);
+$('api-manage').onclick = () => openApiPanel('all');
+$('api-panel-close').onclick = () => $('api-panel').close();
+$('api-panel-add').onclick = () => openApiDialog(null);
 $('api-cancel').onclick = () => $('api-dialog').close();
 $('api-form').onsubmit = submitApi;
 
+$('task-manage').onclick = () => openTaskPanel('all');
+// 侧栏与抽屉的统计卡片：点击后打开抽屉并按该卡片筛选
+for (const card of document.querySelectorAll('[data-task-filter]')) {
+    card.onclick = () => openTaskPanel(card.dataset.taskFilter);
+}
+$('task-filter-query').onclick = applyTaskFilters;
+$('mcp-filter-query').onclick = applyMcpFilters;
+$('mcp-filter-reset').onclick = () => {
+    clearPanelTimeFields('mcp');
+    mcpTimeRange = { createdStart: null, createdEnd: null, lastStart: null, lastEnd: null };
+    setPanelFilterHint('mcp-filter-hint', '');
+    renderMcpPanel();
+};
+$('api-filter-query').onclick = applyApiFilters;
+$('api-filter-reset').onclick = () => {
+    clearPanelTimeFields('api');
+    apiTimeRange = { createdStart: null, createdEnd: null, lastStart: null, lastEnd: null };
+    setPanelFilterHint('api-filter-hint', '');
+    renderApiPanel();
+};
+$('task-filter-reset').onclick = () => {
+    for (const id of ['task-filter-created-start', 'task-filter-created-end',
+        'task-filter-last-start', 'task-filter-last-end']) {
+        setDateTimeFieldValue(id, '');
+    }
+    taskTimeRange = { createdStart: null, createdEnd: null, lastStart: null, lastEnd: null };
+    setTaskFilterHint('');
+    renderTaskList();
+};
+$('task-panel-close').onclick = () => $('task-panel').close();
+$('task-add').onclick = () => openTaskDialog(null);
+$('task-cancel').onclick = () => $('task-dialog').close();
+$('task-form').onsubmit = submitTask;
+$('task-target-type').onchange = () => renderTaskTargetOptions('');
+$('task-target').onchange = updateTaskTargetDescription;
+$('task-frequency').onchange = updateTaskScheduleRows;
+$('task-interval-unit').onchange = updateTaskScheduleRows;
+$('task-weekday').onchange = updateTaskSchedulePreview;
+['task-hour', 'task-minute'].forEach(id => {
+    $(id).onchange = updateTaskSchedulePreview;
+});
+['task-day-of-month', 'task-interval', 'task-cron'].forEach(id => {
+    $(id).oninput = updateTaskSchedulePreview;
+});
+$('task-log-close').onclick = () => $('task-log-dialog').close();
+$('task-log-query').onclick = refreshTaskLogs;
+$('task-log-reset').onclick = () => {
+    setDateTimeFieldValue('task-log-start', '');
+    setDateTimeFieldValue('task-log-end', '');
+    refreshTaskLogs();
+};
+
 // 可用工具：管理面板的搜索、筛选、排序与批量标注
 $('tool-manage').onclick = () => $('tool-dialog').showModal();
+// 侧栏工具卡片：点击后打开抽屉并展示该卡片对应的数据
+for (const card of document.querySelectorAll('[data-tool-card]')) {
+    card.onclick = () => openToolPanelPreset(card.dataset.toolCard);
+}
 $('tool-panel-close').onclick = () => $('tool-dialog').close();
 $('tool-search').oninput = (event) => {
     toolQuery = event.target.value.trim().toLowerCase();
@@ -1153,9 +2384,7 @@ $('tool-filters').onclick = (event) => {
     const button = event.target.closest('.tool-filter');
     if (!button) return;
     toolFilter = button.dataset.filter;
-    $('tool-filters').querySelectorAll('.tool-filter').forEach(item => {
-        item.classList.toggle('active', item === button);
-    });
+    syncToolFilterButtons();
     renderToolGroups();
 };
 $('tool-source-filters').onclick = (event) => {
@@ -1169,10 +2398,7 @@ $('tool-source-filters').onclick = (event) => {
     } else {
         toolSourceFilters.add(source);
     }
-    $('tool-source-filters').querySelectorAll('.tool-filter').forEach(item => {
-        const isAll = item.dataset.source === 'all';
-        item.classList.toggle('active', isAll ? toolSourceFilters.size === 0 : toolSourceFilters.has(item.dataset.source));
-    });
+    syncToolFilterButtons();
     renderToolGroups();
 };
 $('tool-sort').onchange = (event) => {
@@ -1181,16 +2407,28 @@ $('tool-sort').onchange = (event) => {
 };
 $('tool-batch-clear').onclick = () => batchSetDangerous(toolCache.tools, false);
 
-// 页面加载时立即请求一次 MCP、API 与工具列表
+// 初始化时间选择控件与任务表单的时/分下拉
+setupDateTimeFields();
+fillTimeSelect($('task-hour'), 23);
+$('task-hour').value = '8';
+fillTimeSelect($('task-minute'), 59);
+$('task-minute').value = '0';
+
+// 初始化统计卡片的高亮状态
+syncTaskFilterCards();
+
+// 页面加载时立即请求一次 MCP、API、定时任务与工具列表
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
         loadMcps();
         loadApiTools();
+        loadTasks();
         loadTools();
     });
 } else {
     loadMcps();
     loadApiTools();
+    loadTasks();
     loadTools();
 }
 
@@ -1265,10 +2503,68 @@ function message(role, kind) {
     label.textContent = role;
     const text = document.createElement('div');
     text.className = 'text';
-    el.append(label, text);
+    const time = document.createElement('div');
+    time.className = 'msg-time';
+    time.hidden = true;
+    el.append(label, text, time);
     $('messages').appendChild(el);
     $('messages').scrollTop = $('messages').scrollHeight;
     return text;
+}
+
+/** 记录气泡发起时间，调用后时间行显示「发起 yyyy-MM-dd HH:mm:ss」 */
+function markMessageStart(textEl, when = Date.now()) {
+    const el = textEl && textEl.closest ? textEl.closest('.message') : null;
+    if (!el) return;
+    el.dataset.startedAt = String(when);
+    renderMessageTime(el);
+}
+
+/** 记录气泡完成时间，调用后时间行追加「完成 yyyy-MM-dd HH:mm:ss」 */
+function markMessageEnd(textEl, when = Date.now()) {
+    const el = textEl && textEl.closest ? textEl.closest('.message') : null;
+    if (!el) return;
+    el.dataset.finishedAt = String(when);
+    renderMessageTime(el);
+}
+
+function renderMessageTime(el) {
+    const box = el.querySelector('.msg-time');
+    if (!box) return;
+    const start = Number(el.dataset.startedAt || 0);
+    if (!start) {
+        box.hidden = true;
+        box.textContent = '';
+        return;
+    }
+    const parts = [`发起 ${formatClock(start)}`];
+    const end = Number(el.dataset.finishedAt || 0);
+    if (end) parts.push(`完成 ${formatClock(end)}`);
+    box.textContent = parts.join(' · ');
+    box.hidden = false;
+}
+
+function formatClock(ts) {
+    const d = new Date(ts);
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} `
+        + `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** 历史回放：按后端记录的时间补上发起/完成时间，旧数据无时间则保持隐藏 */
+function applyHistoryTime(textEl, item) {
+    const start = parseHistoryTime(item.startedAt);
+    const end = parseHistoryTime(item.finishedAt);
+    if (!start) return;
+    markMessageStart(textEl, start);
+    if (end) markMessageEnd(textEl, end);
+}
+
+/** 后端时间格式为 yyyy-MM-dd HH:mm:ss[.SSS]，转成可解析的本地时间 */
+function parseHistoryTime(value) {
+    if (!value) return 0;
+    const ts = Date.parse(String(value).trim().replace(' ', 'T'));
+    return Number.isNaN(ts) ? 0 : ts;
 }
 
 /* ==================== Markdown 表格渲染 ==================== */
@@ -1371,7 +2667,9 @@ const MD_RATIO_HEADER_RE = /占比|百分比|比例|增长|环比|同比|均价|
  */
 function mdTotalRow(header, aligns, rows) {
     if (!rows || rows.length < 2) return null;
-    const hasTotal = rows.some(row => /^(合计|总计)$/.test(String(row[0] ?? '').replace(/\s/g, '')));
+    // 单元格可能带 markdown 强调（如 **合计**），需去掉标记后再判断是否已有合计行
+    const hasTotal = rows.some(row => /^(合计|总计)[：:]?$/.test(
+        String(row[0] ?? '').replace(/[*_`~]/g, '').replace(/\s/g, '')));
     if (hasTotal) return null;
     const quantityIndexes = header
         .map((cell, index) => ({ text: String(cell ?? ''), index }))
@@ -1831,6 +3129,13 @@ function trace(type, detail, raw, source) {
 
 $('close-detail').onclick = () => $('detail').close();
 
+// 点击抽屉/弹窗的空白背景（backdrop）时自动关闭
+for (const dialog of document.querySelectorAll('dialog')) {
+    dialog.addEventListener('click', event => {
+        if (event.target === dialog) dialog.close();
+    });
+}
+
 const TOOL_STATE_TEXT = { SUCCESS: '成功', ERROR: '失败', INTERRUPTED: '中断', DENIED: '拒绝', RUNNING: '执行中' };
 
 // TOOL_RESULT 是终态事件：RUNNING 或缺失都说明框架没给终态，按成功处理
@@ -1973,6 +3278,7 @@ async function resolveConfirm(card, approved, pending) {
     });
 
     const target = message('助手', 'assistant');
+    markMessageStart(target);
     target.innerHTML = '<span class="cursor"></span>';
     const state = { done: false };
 
@@ -2012,10 +3318,16 @@ async function resolveConfirm(card, approved, pending) {
         setStatus(`失败：${error.message}`, true);
     } finally {
         streaming = false;
+        markMessageEnd(target);
         $('send').hidden = false;
         $('send').disabled = false;
         $('stop').hidden = true;
         $('stop').disabled = false;
+        if (pendingNotifySessionId && !state.awaitingConfirm) {
+            const notified = pendingNotifySessionId;
+            pendingNotifySessionId = null;
+            openConversation(notified);
+        }
     }
 }
 
@@ -2100,8 +3412,11 @@ async function consumeStream(response, target, state) {
 
 async function send(text) {
     lastUserQuestion = text;
-    message('你', 'user').textContent = text;
+    const userBubble = message('你', 'user');
+    userBubble.textContent = text;
+    markMessageStart(userBubble);
     const target = message('助手', 'assistant');
+    markMessageStart(target);
     target.innerHTML = '<span class="cursor"></span>';
     const state = { done: false };
 
@@ -2152,10 +3467,16 @@ async function send(text) {
         setStatus(`失败：${error.message}`, true);
     } finally {
         streaming = false;
+        markMessageEnd(target);
         $('send').hidden = false;
         $('send').disabled = false;
         $('stop').hidden = true;
         $('stop').disabled = false;
+        if (pendingNotifySessionId && !state.awaitingConfirm) {
+            const notified = pendingNotifySessionId;
+            pendingNotifySessionId = null;
+            openConversation(notified);
+        }
     }
 }
 

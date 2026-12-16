@@ -6,7 +6,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
     <title>AgentScope · ChatEvent 流式对话</title>
-    <link rel="stylesheet" href="/chat.css?v=58">
+    <link rel="stylesheet" href="/chat.css?v=68">
     <style>
         .cursor { display: inline-block; width: 6px; height: 13px; background: #246a5b; vertical-align: text-bottom; animation: blink 1s steps(2) infinite; }
         @keyframes blink { 50% { opacity: 0; } }
@@ -45,26 +45,36 @@
             <option value="LOCAL">LOCAL</option>
         </select>
 
-        <section class="guide">
+        <section class="guide tool-entry">
             <h2>MCP 服务<span class="guide-note">（来自 MySQL）</span></h2>
-            <button id="mcp-add" type="button" class="primary mcp-add">＋ 添加 MCP</button>
-            <ul id="mcp-list" class="mcp-list">
-                <li class="placeholder">加载中…</li>
-            </ul>
+            <div id="mcp-side-cards" class="task-summary-cards category-cards">
+                <div class="task-summary-card"><b>—</b><span>加载中…</span></div>
+            </div>
+            <button id="mcp-manage" type="button" class="primary tool-manage">管理 MCP 服务</button>
         </section>
-        <section class="guide">
+        <section class="guide tool-entry">
             <h2>本地 API<span class="guide-note">（配置后注册为工具）</span></h2>
-            <button id="api-add" type="button" class="primary mcp-add">＋ 添加 API</button>
-            <ul id="api-list" class="mcp-list">
-                <li class="placeholder">加载中…</li>
-            </ul>
+            <div id="api-side-cards" class="task-summary-cards category-cards">
+                <div class="task-summary-card"><b>—</b><span>加载中…</span></div>
+            </div>
+            <button id="api-manage" type="button" class="primary tool-manage">管理本地 API</button>
+        </section>
+        <section class="guide tool-entry">
+            <h2>定时任务<span class="guide-note">（运行期可管理）</span></h2>
+            <div class="task-summary-cards task-side-cards">
+                <button type="button" class="task-summary-card" data-task-filter="all"><b id="task-side-total">—</b><span>全部任务</span></button>
+                <button type="button" class="task-summary-card" data-task-filter="daily"><b id="task-side-daily">—</b><span>每日执行</span></button>
+                <button type="button" class="task-summary-card" data-task-filter="weekly"><b id="task-side-weekly">—</b><span>每周执行</span></button>
+                <button type="button" class="task-summary-card" data-task-filter="monthly"><b id="task-side-monthly">—</b><span>每月执行</span></button>
+            </div>
+            <button id="task-manage" type="button" class="primary tool-manage">管理定时任务</button>
         </section>
         <section class="guide tool-entry">
             <h2>可用工具<span class="guide-note">（统一在管理面板中标注）</span></h2>
             <div class="tool-summary">
-                <div class="tool-summary-item"><b id="tool-total">—</b><span>全部</span></div>
-                <div class="tool-summary-item"><b id="tool-danger-count">0</b><span>危险</span></div>
-                <div class="tool-summary-item"><b id="tool-source-count">—</b><span>来源</span></div>
+                <button type="button" class="tool-summary-item" data-tool-card="all"><b id="tool-total">—</b><span>全部</span></button>
+                <button type="button" class="tool-summary-item" data-tool-card="dangerous"><b id="tool-danger-count">0</b><span>危险</span></button>
+                <button type="button" class="tool-summary-item" data-tool-card="source"><b id="tool-source-count">—</b><span>来源</span></button>
             </div>
             <button id="tool-manage" type="button" class="primary tool-manage">管理工具</button>
         </section>
@@ -226,7 +236,7 @@
             <select id="api-category">
                 <option value="一线通">一线通</option>
                 <option value="其它">其它</option>
-                <option value="">不带认证</option>
+                <option value="">无需认证</option>
             </select>
         </label>
         <label>参数定义（JSON 数组，可直接粘贴）
@@ -275,6 +285,233 @@
         </div>
     </form>
 </dialog>
+<dialog id="task-dialog" class="mcp-dialog">
+    <form id="task-form">
+        <h2 id="task-dialog-title">添加定时任务</h2>
+        <label>任务名称
+            <input id="task-name" required maxlength="100" autocomplete="off" placeholder="如 每日订单推送">
+        </label>
+        <label>目标类型
+            <select id="task-target-type">
+                <option value="TOOL">工具</option>
+                <option value="HANDLER">内置处理器</option>
+            </select>
+        </label>
+        <label>执行目标
+            <select id="task-target" required>
+                <option value="">加载中…</option>
+            </select>
+        </label>
+        <div id="task-target-desc" class="task-target-desc">
+            <span id="task-target-source" class="task-source-badge">工具</span>
+            <span id="task-target-text" class="task-target-text">选择工具或处理器后显示说明</span>
+        </div>
+        <label>用途说明（告诉 Agent 或工具要完成什么）
+            <textarea id="task-purpose" rows="3" required maxlength="500" autocomplete="off"
+                      placeholder="如：每日 8:00 通过对话框推送各分公司本月订单情况"></textarea>
+        </label>
+        <label>参数（JSON，可选）
+            <textarea id="task-params" rows="2" autocomplete="off"
+                      placeholder='如 {"month":"2026-12"}；填写后直接调用工具，留空则由 Agent 按用途说明执行'></textarea>
+        </label>
+        <div class="task-schedule-grid">
+            <label>执行周期
+                <select id="task-frequency">
+                    <option value="DAILY">每日</option>
+                    <option value="WEEKLY">每周</option>
+                    <option value="MONTHLY">每月</option>
+                    <option value="CUSTOM">自定义 cron</option>
+                </select>
+            </label>
+            <label>重复间隔
+                <select id="task-interval-unit">
+                    <option value="NONE">不重复</option>
+                    <option value="MINUTES">每隔 N 分钟</option>
+                    <option value="HOURS">每隔 N 小时</option>
+                </select>
+            </label>
+        </div>
+        <div class="task-schedule-grid">
+            <label id="task-hour-row">几点
+                <select id="task-hour" aria-label="执行小时"></select>
+            </label>
+            <label id="task-minute-row">几分
+                <select id="task-minute" aria-label="执行分钟"></select>
+            </label>
+            <label id="task-weekday-row">星期
+                <select id="task-weekday">
+                    <option value="1">周一</option>
+                    <option value="2">周二</option>
+                    <option value="3">周三</option>
+                    <option value="4">周四</option>
+                    <option value="5">周五</option>
+                    <option value="6">周六</option>
+                    <option value="7">周日</option>
+                </select>
+            </label>
+            <label id="task-day-row">每月日期
+                <input id="task-day-of-month" type="number" min="1" max="31" value="1">
+            </label>
+            <label id="task-interval-row"><span id="task-interval-label">间隔（分钟）</span>
+                <input id="task-interval" type="number" min="1" value="30">
+            </label>
+        </div>
+        <label id="task-cron-row" hidden>cron 表达式（自定义）
+            <input id="task-cron" maxlength="64" autocomplete="off" placeholder="0 0 8 * * *">
+        </label>
+        <p id="task-schedule-preview" class="task-hint"></p>
+        <label id="task-notify-row">推送会话
+            <select id="task-notify-session"></select>
+        </label>
+        <p id="task-notify-hint" class="task-hint">任务结果会写入当前登录用户的所选会话并实时推送；选择「不推送」则只执行并记录日志。</p>
+        <label class="mcp-check">
+            <input id="task-enabled" type="checkbox" checked> 启用该任务
+        </label>
+        <p id="task-error" class="mcp-error" hidden></p>
+        <div class="mcp-actions">
+            <button type="button" id="task-cancel">取消</button>
+            <button type="submit" id="task-submit" class="primary">保存</button>
+        </div>
+    </form>
+</dialog>
+<dialog id="task-panel" class="tool-dialog">
+    <div class="tool-panel">
+        <header class="tool-panel-head">
+            <div>
+                <h2>定时任务管理</h2>
+                <p id="task-panel-summary">加载中…</p>
+            </div>
+            <div class="task-panel-actions">
+                <button id="task-add" type="button" class="primary">＋ 添加任务</button>
+                <button id="task-panel-close" type="button">关闭</button>
+            </div>
+        </header>
+        <div class="task-summary-cards">
+            <button type="button" class="task-summary-card" data-task-filter="all"><b id="task-count-total">—</b><span>全部任务</span></button>
+            <button type="button" class="task-summary-card" data-task-filter="daily"><b id="task-count-daily">—</b><span>每日执行</span></button>
+            <button type="button" class="task-summary-card" data-task-filter="weekly"><b id="task-count-weekly">—</b><span>每周执行</span></button>
+            <button type="button" class="task-summary-card" data-task-filter="monthly"><b id="task-count-monthly">—</b><span>每月执行</span></button>
+        </div>
+        <div class="task-filter-toolbar">
+            <div class="task-filter-group">
+                <span class="task-filter-label">创建时间段</span>
+                <div class="datetime-field" data-datetime="task-filter-created-start"></div>
+                <span class="task-filter-sep">至</span>
+                <div class="datetime-field" data-datetime="task-filter-created-end"></div>
+            </div>
+            <div class="task-filter-group">
+                <span class="task-filter-label">最近执行时间段</span>
+                <div class="datetime-field" data-datetime="task-filter-last-start"></div>
+                <span class="task-filter-sep">至</span>
+                <div class="datetime-field" data-datetime="task-filter-last-end"></div>
+            </div>
+            <div class="task-filter-actions">
+                <button type="button" id="task-filter-query">查询</button>
+                <button type="button" id="task-filter-reset">重置</button>
+            </div>
+        </div>
+        <p id="task-filter-hint" class="task-filter-hint" hidden></p>
+        <ul id="task-list" class="mcp-list task-drawer-list">
+            <li class="placeholder">加载中…</li>
+        </ul>
+    </div>
+</dialog>
+<dialog id="task-log-dialog" class="mcp-dialog task-log-dialog">
+    <h2 id="task-log-title">执行日志</h2>
+    <div class="task-log-toolbar">
+        <span>按时间段查询（精确到秒）</span>
+        <div class="task-log-range">
+            <label>开始
+                <div class="datetime-field" data-datetime="task-log-start"></div>
+            </label>
+            <label>结束
+                <div class="datetime-field" data-datetime="task-log-end"></div>
+            </label>
+            <button type="button" id="task-log-query">查询</button>
+            <button type="button" id="task-log-reset">最近 50 条</button>
+        </div>
+    </div>
+    <div id="task-log-list" class="task-log-list">
+        <p class="placeholder">加载中…</p>
+    </div>
+    <div class="mcp-actions">
+        <button type="button" id="task-log-close">关闭</button>
+    </div>
+</dialog>
+<dialog id="api-panel" class="tool-dialog">
+    <div class="tool-panel">
+        <header class="tool-panel-head">
+            <div>
+                <h2>本地 API 管理</h2>
+                <p id="api-panel-summary">加载中…</p>
+            </div>
+            <div class="task-panel-actions">
+                <button id="api-panel-add" type="button" class="primary">＋ 添加 API</button>
+                <button id="api-panel-close" type="button">关闭</button>
+            </div>
+        </header>
+        <div id="api-panel-cards" class="task-summary-cards category-cards"></div>
+        <div class="task-filter-toolbar">
+            <div class="task-filter-group">
+                <span class="task-filter-label">创建时间段</span>
+                <div class="datetime-field" data-datetime="api-filter-created-start"></div>
+                <span class="task-filter-sep">至</span>
+                <div class="datetime-field" data-datetime="api-filter-created-end"></div>
+            </div>
+            <div class="task-filter-group">
+                <span class="task-filter-label">最近执行时间段</span>
+                <div class="datetime-field" data-datetime="api-filter-last-start"></div>
+                <span class="task-filter-sep">至</span>
+                <div class="datetime-field" data-datetime="api-filter-last-end"></div>
+            </div>
+            <div class="task-filter-actions">
+                <button type="button" id="api-filter-query">查询</button>
+                <button type="button" id="api-filter-reset">重置</button>
+            </div>
+        </div>
+        <p id="api-filter-hint" class="task-filter-hint" hidden></p>
+        <ul id="api-panel-list" class="mcp-list task-drawer-list">
+            <li class="placeholder">加载中…</li>
+        </ul>
+    </div>
+</dialog>
+<dialog id="mcp-panel" class="tool-dialog">
+    <div class="tool-panel">
+        <header class="tool-panel-head">
+            <div>
+                <h2>MCP 服务管理</h2>
+                <p id="mcp-panel-summary">加载中…</p>
+            </div>
+            <div class="task-panel-actions">
+                <button id="mcp-panel-add" type="button" class="primary">＋ 添加 MCP</button>
+                <button id="mcp-panel-close" type="button">关闭</button>
+            </div>
+        </header>
+        <div id="mcp-panel-cards" class="task-summary-cards category-cards"></div>
+        <div class="task-filter-toolbar">
+            <div class="task-filter-group">
+                <span class="task-filter-label">创建时间段</span>
+                <div class="datetime-field" data-datetime="mcp-filter-created-start"></div>
+                <span class="task-filter-sep">至</span>
+                <div class="datetime-field" data-datetime="mcp-filter-created-end"></div>
+            </div>
+            <div class="task-filter-group">
+                <span class="task-filter-label">最近执行时间段</span>
+                <div class="datetime-field" data-datetime="mcp-filter-last-start"></div>
+                <span class="task-filter-sep">至</span>
+                <div class="datetime-field" data-datetime="mcp-filter-last-end"></div>
+            </div>
+            <div class="task-filter-actions">
+                <button type="button" id="mcp-filter-query">查询</button>
+                <button type="button" id="mcp-filter-reset">重置</button>
+            </div>
+        </div>
+        <p id="mcp-filter-hint" class="task-filter-hint" hidden></p>
+        <ul id="mcp-panel-list" class="mcp-list task-drawer-list">
+            <li class="placeholder">加载中…</li>
+        </ul>
+    </div>
+</dialog>
 <dialog id="tool-dialog" class="tool-dialog">
     <div class="tool-panel">
         <header class="tool-panel-head">
@@ -317,6 +554,6 @@
         </div>
     </div>
 </dialog>
-<script src="/chat-api.js?v=61" type="module"></script>
+<script src="/chat-api.js?v=76" type="module"></script>
 </body>
 </html>

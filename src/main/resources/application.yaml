@@ -33,6 +33,17 @@ harness:
   memory:
     retention-days: ${HARNESS_MEMORY_RETENTION_DAYS:30}
 
+# 固定定时任务配置
+jobs:
+  # 调度时区
+  zone: ${JOBS_ZONE:Asia/Shanghai}
+  # 清理工作区中的过期会话目录
+  session-cleanup:
+    enabled: ${JOBS_SESSION_CLEANUP_ENABLED:true}
+    # Spring 6 段 cron：秒 分 时 日 月 周，默认每天 02:30
+    cron: ${JOBS_SESSION_CLEANUP_CRON:0 30 2 * * *}
+    retention-days: ${JOBS_SESSION_CLEANUP_RETENTION_DAYS:30}
+
 local-system:
   # 代码内置工具（LocalSystemTools）对接的本地系统接口地址
   base-url: ${LOCAL_SYSTEM_BASE_URL:http://127.0.0.1:9090}

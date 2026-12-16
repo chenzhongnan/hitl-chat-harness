@@ -2,6 +2,7 @@ package cn.czn.agentscope.example.hitlchat.dto;
 
 import lombok.Data;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -81,4 +82,24 @@ public class McpServer {
      * 运行时已注册的工具名，仅用于前端展示，不持久化
      */
     private List<String> tools = new ArrayList<>();
+
+    /**
+     * 创建时间，用于列表展示与时间段筛选
+     */
+    private LocalDateTime createdAt;
+
+    /**
+     * 最近一次工具调用时间
+     */
+    private LocalDateTime lastRunAt;
+
+    /**
+     * 最近一次调用状态：SUCCESS / ERROR / DENIED / INTERRUPTED
+     */
+    private String lastStatus;
+
+    /**
+     * 最近一次调用结果摘要
+     */
+    private String lastMessage;
 }

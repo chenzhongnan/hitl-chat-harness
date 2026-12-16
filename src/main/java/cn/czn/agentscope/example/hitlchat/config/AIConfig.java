@@ -8,6 +8,7 @@ import cn.czn.agentscope.example.hitlchat.tool.TruckWideTools;
 import io.agentscope.core.model.GenerateOptions;
 import io.agentscope.core.tool.Toolkit;
 import io.agentscope.extensions.model.dashscope.DashScopeChatModel;
+import io.agentscope.extensions.model.dashscope.EndpointType;
 import io.agentscope.extensions.model.dashscope.formatter.DashScopeChatFormatter;
 import io.agentscope.extensions.model.ollama.OllamaChatModel;
 import io.agentscope.extensions.model.ollama.formatter.OllamaChatFormatter;
@@ -44,10 +45,26 @@ public class AIConfig {
                 .apiKey(System.getProperty("API_KEY"))
                 .modelName(System.getProperty("DASHSCOPE_MODEL_NAME"))
                 .baseUrl(System.getProperty("DASHSCOPE_BASE_URL"))
+                .endpointType(resolveDashScopeEndpointType())
                 .enableThinking(Boolean.parseBoolean(System.getProperty("DASHSCOPE_ENABLE_THINKING")))
                 .stream(Boolean.parseBoolean(System.getProperty("DASHSCOPE_ENABLE_STREAM")))
                 .formatter(new DashScopeChatFormatter())
                 .build();
+    }
+
+    /**
+     * DashScope 原生接口分文本（/text-generation）和多模态（/multimodal-generation）两个端点。
+     * 新模型（如 qwen4-max）只支持多模态端点，走文本端点会返回 400“url error”，
+     * 可通过 DASHSCOPE_ENDPOINT_TYPE=TEXT|MULTIMODAL 指定，默认 AUTO 由 SDK 按模型名推断。
+     */
+    private EndpointType resolveDashScopeEndpointType() {
+        String configured = System.getProperty("DASHSCOPE_ENDPOINT_TYPE", "AUTO").trim().toUpperCase();
+        for (EndpointType type : EndpointType.values()) {
+            if (type.name().equals(configured)) {
+                return type;
+            }
+        }
+        return EndpointType.AUTO;
     }
 
     @Bean

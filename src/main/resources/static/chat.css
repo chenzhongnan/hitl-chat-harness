@@ -384,6 +384,16 @@ h1 {
   white-space:pre-wrap;
   overflow-wrap:anywhere;
 }
+/* 气泡时间：发起 / 完成 */
+.msg-time {
+  margin-top: 7px;
+  font-size: 11px;
+  color: #8b97a3;
+  letter-spacing: .02em;
+}
+.message.user .msg-time {
+  text-align: right;
+}
 /* Markdown 表格：横向可滚动，避免撑破气泡 */
 .md-table {
   margin: 10px 0;
@@ -930,7 +940,9 @@ pre {
     align-items:center;
   }
   .guide.tool-entry h2,
-  .guide.tool-entry .tool-summary {
+  .guide.tool-entry .tool-summary,
+  .guide.tool-entry .task-side-cards,
+  .guide.tool-entry .category-cards {
     display:none;
   }
   .guide.tool-entry .tool-manage {
@@ -1088,6 +1100,16 @@ pre {
   border: 1px solid #e1eae7;
   border-radius: 9px;
   background: #f7faf9;
+  color: inherit;
+  cursor: pointer;
+}
+.tool-summary-item:hover {
+  border-color: #9cc3ba;
+  background: #eef6f3;
+}
+.tool-summary-item:focus-visible {
+  outline: 2px solid #246a5b;
+  outline-offset: 1px;
 }
 .tool-summary-item b {
   font-size: 15px;
@@ -1192,6 +1214,239 @@ pre {
   flex: 1;
   overflow: auto;
   padding-right: 2px;
+}
+/* 定时任务抽屉 */
+.task-panel-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+.task-summary-cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.task-summary-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid #e3ece9;
+  border-radius: 10px;
+  background: #f7faf9;
+  text-align: left;
+  cursor: pointer;
+}
+.task-summary-card:hover {
+  border-color: #9cc3ba;
+  background: #f0f7f4;
+}
+.task-summary-card.active {
+  border-color: #246a5b;
+  background: #e9f4f0;
+  box-shadow: inset 0 0 0 1px #246a5b;
+}
+.task-summary-card:focus-visible {
+  outline: 2px solid #246a5b;
+  outline-offset: 1px;
+}
+.task-summary-card b {
+  color: #246a5b;
+  font-size: 20px;
+  line-height: 1.1;
+}
+.task-summary-card span {
+  color: #798492;
+  font-size: 11px;
+}
+/* 时间选择控件：日期输入 + 时/分/秒下拉 */
+.datetime-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px 5px;
+  border: 1px solid #d8e3e0;
+  border-radius: 7px;
+  background: #fff;
+  transition: border-color .15s, box-shadow .15s;
+}
+.datetime-field:hover {
+  border-color: #b9d3cc;
+}
+.datetime-field:focus-within {
+  border-color: #246a5b;
+  box-shadow: 0 0 0 2px rgba(36, 106, 91, .12);
+}
+.datetime-field .datetime-date {
+  width: 126px;
+  margin: 0;
+  padding: 3px 2px;
+  border: none;
+  background: transparent;
+  color: #3d5b56;
+  font: 12px/1.4 inherit;
+  outline: none;
+}
+.datetime-field .datetime-select {
+  width: auto;
+  margin: 0;
+  padding: 3px 1px;
+  border: none;
+  background: transparent;
+  color: #3d5b56;
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+  outline: none;
+  cursor: pointer;
+}
+.datetime-field .datetime-colon {
+  color: #8a96a3;
+  font-size: 11px;
+}
+.datetime-field:not(.filled) {
+  color: #8a96a3;
+}
+/* 定时任务：创建时间段与最近执行时间段查询 */
+.task-filter-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 16px;
+  padding: 8px 10px;
+  border: 1px solid #e3ece9;
+  border-radius: 10px;
+  background: #f7faf9;
+}
+.task-filter-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.task-filter-label {
+  color: #647184;
+  font-size: 11px;
+}
+.task-filter-sep {
+  color: #8a96a3;
+  font-size: 11px;
+}
+.task-filter-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+.task-filter-actions button {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.task-filter-hint {
+  margin: 0;
+  color: #6b7d78;
+  font-size: 11px;
+}
+.task-filter-hint.error {
+  color: #b42318;
+}
+.task-drawer-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-right: 2px;
+}
+.task-drawer-list li.mcp-row {
+  padding: 10px 12px;
+  border: 1px solid #e6eeeb;
+  border-radius: 10px;
+  background: #fff;
+}
+.task-side-cards {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.task-side-cards .task-summary-card {
+  padding: 7px 9px;
+}
+.task-side-cards .task-summary-card b {
+  font-size: 16px;
+}
+/* 认证类别卡片：侧栏与抽屉统一每行 4 个 */
+.category-cards {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.category-cards .task-summary-card {
+  display: flex;
+  width: auto;
+  margin: 0;
+  padding: 7px 5px;
+  text-align: left;
+}
+.category-cards .task-summary-card b {
+  font-size: 15px;
+}
+.category-cards .task-summary-card span {
+  max-width: 100%;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* MCP / 本地 API 列表中的最近执行信息 */
+.run-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: #6b7d78;
+  min-width: 0;
+}
+.run-meta.empty {
+  color: #98a4ae;
+}
+.run-time {
+  flex: none;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.run-status {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 8px;
+  line-height: 16px;
+  font-size: 10px;
+  background: #eef0f2;
+  color: #7a8592;
+}
+.run-status.success {
+  background: #e7f3ef;
+  color: #2f6b5d;
+}
+.run-status.error {
+  background: #fdf3f2;
+  color: #a8403a;
+}
+.run-status.denied,
+.run-status.interrupted {
+  background: #fbf3e3;
+  color: #8a6420;
+}
+.run-message {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #7b8a95;
+}
+@media (max-width: 560px) {
+  .task-summary-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .task-log-range input {
+    width: 100%;
+  }
 }
 .tool-source-badge {
   flex: none;
@@ -1382,11 +1637,6 @@ pre {
 }
 
 /* MCP 服务列表 */
-.mcp-add {
-  width: 100%;
-  margin-bottom: 4px;
-  font-size: 12px;
-}
 .mcp-list {
   list-style: none;
   margin: 0;
@@ -1568,7 +1818,8 @@ pre {
   font-size: 12px;
 }
 .mcp-dialog input,
-.mcp-dialog textarea {
+.mcp-dialog textarea,
+.mcp-dialog select {
   display: block;
   width: 100%;
   margin-top: 5px;
@@ -1581,6 +1832,54 @@ pre {
 }
 .mcp-dialog textarea {
   resize: vertical;
+}
+/* 定时任务：频率字段与目标说明 */
+.task-schedule-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.task-schedule-grid > label {
+  flex: 1 1 110px;
+  margin-top: 8px;
+}
+.mcp-dialog .task-hint {
+  margin: 6px 0 0;
+  color: #7a8592;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.task-target-desc {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border: 1px solid #e6ebf0;
+  border-radius: 8px;
+  background: #f8fafb;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #5b6673;
+}
+.task-source-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e7f1ee;
+  color: #246a5b;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.task-target-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  word-break: break-word;
+  min-width: 0;
 }
 .mcp-dialog .mcp-check {
   display: flex;
@@ -1609,6 +1908,131 @@ pre {
 }
 .mcp-dialog .mcp-actions button {
   float: none;
+}
+
+/* 定时任务执行日志 */
+.task-log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  color: #7a8592;
+  font-size: 11px;
+}
+.task-log-range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px;
+}
+.task-log-range label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: #798492;
+  font-size: 10px;
+}
+.task-log-range .datetime-field {
+  margin-top: 0;
+}
+/* 日志弹窗：加宽加高，Markdown 内容更易阅读 */
+.task-log-dialog {
+  width: min(1040px, 94vw);
+  max-width: 94vw;
+}
+.task-log-dialog .task-log-list {
+  max-height: 70vh;
+}
+.task-log-toolbar button {
+  width: auto;
+  padding: 2px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+}
+.task-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 55vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.task-log-list .placeholder {
+  margin: 0;
+  color: #798492;
+  font-size: 11px;
+}
+.task-log-row {
+  flex: none;
+  border: 1px solid #e3ece9;
+  border-radius: 9px;
+  background: #fff;
+  overflow: hidden;
+}
+.task-log-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: #eef2f5;
+  color: #2b3a48;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.task-log-head::-webkit-details-marker {
+  display: none;
+}
+.task-log-head::after {
+  content: '▸';
+  margin-left: auto;
+  color: #7a8592;
+  font-size: 11px;
+  transition: transform .15s;
+}
+.task-log-row[open] .task-log-head::after {
+  transform: rotate(90deg);
+}
+.task-log-row.success > .task-log-head {
+  background: #e7f3ef;
+  color: #235c4f;
+}
+.task-log-row.failed > .task-log-head {
+  background: #fdf0ef;
+  color: #8f322d;
+}
+.task-log-row.running > .task-log-head {
+  background: #eaf1fb;
+  color: #2f4f74;
+}
+.task-log-title {
+  font-weight: 700;
+  letter-spacing: .2px;
+}
+.task-log-message {
+  padding: 8px 10px;
+  background: #fff;
+  color: #3d4d5c;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.task-log-message > :first-child {
+  margin-top: 0;
+}
+.task-log-message .md-p {
+  margin: 4px 0 0;
+}
+.task-log-message .md-table {
+  display: block;
+  overflow-x: auto;
+}
+.task-log-message .md-list {
+  margin: 4px 0 0;
 }
 
 /* 登录认证对话框：token 状态与保存结果 */

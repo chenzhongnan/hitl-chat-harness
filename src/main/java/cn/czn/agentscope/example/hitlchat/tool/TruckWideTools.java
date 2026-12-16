@@ -5,11 +5,14 @@ import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import lombok.extern.slf4j.Slf4j;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 供 LLM 调用的车辆宽表问数工具（get/search/stats 三合一入口）。
@@ -26,6 +29,9 @@ public class TruckWideTools {
     private final int maxListRows;
     /** 统计分组送入模型的最大行数 */
     private final int maxGroupRows;
+    /** 办事处全量名称缓存：按办事处分组时用于补齐 0 台办事处 */
+    private volatile List<String> bscNameCache = List.of();
+    private volatile long bscNameCacheAt;
 
     public TruckWideTools(TruckWideClient client, int maxListRows, int maxGroupRows) {
         this.client = client;
@@ -158,7 +164,9 @@ public class TruckWideTools {
     @Tool(name = "truck_wide_stats",
             description = "分组统计：数量、金额汇总、分布、排名、按月趋势等聚合问题的首选工具。"
                     + "筛选条件结构与 truck_wide_search 一致；groupBy 传 1~3 个分组维度（逗号分隔）；"
-                    + "不传 groupBy 时返回总台数。做趋势/按月统计时 groupBy 用月份维度（如 real_sale_month），"
+                    + "不传 groupBy 时返回总台数。只按办事处（bsc_name）分组且未限定办事处时，"
+                    + "会自动补齐台账中出现过但没有数据的办事处（0 台），需完整列出。"
+                    + "做趋势/按月统计时 groupBy 用月份维度（如 real_sale_month），"
                     + "dateField 必须选同一业务轴（如实销趋势用 real_sale）。")
     public String truckWideStats(
             @ToolParam(name = "groupBy", required = false,
@@ -293,6 +301,9 @@ public class TruckWideTools {
         Map<String, Object> dataMap = (Map<String, Object>) data;
         long total = dataMap.get("total_rows") instanceof Number n ? n.longValue() : 0;
         List<Map<String, Object>> groups = castRows(dataMap.get("groups"));
+        if (isBscOnlyGrouping(body)) {
+            groups = fillMissingBsc(groups);
+        }
         StringBuilder sb = new StringBuilder("【统计结果】符合条件的共 ").append(total).append(" 台，分组 ").append(groups.size()).append(" 组：\n");
         int shown = 0;
         for (Map<String, Object> g : groups) {
@@ -307,6 +318,89 @@ public class TruckWideTools {
             sb.append("注意：分组已达服务端 1000 行上限，结果不完整。\n");
         }
         return sb.toString();
+    }
+
+    /** 仅按办事处分组且未限定办事处时，才需要补齐无数据的办事处 */
+    private static boolean isBscOnlyGrouping(Map<String, Object> body) {
+        if (!List.of("bsc_name").equals(body.get("group_by"))) {
+            return false;
+        }
+        Object filters = body.get("filters");
+        return !(filters instanceof Map<?, ?> map && map.containsKey("bsc_name"));
+    }
+
+    /** 把台账中出现过但本次结果没有的办事处补为 0 台，排在有数据的办事处之后 */
+    private List<Map<String, Object>> fillMissingBsc(List<Map<String, Object>> groups) {
+        List<String> all = allBscNames();
+        if (all.isEmpty()) {
+            return groups;
+        }
+        Set<String> present = new HashSet<>();
+        for (Map<String, Object> group : groups) {
+            Object value = group.get("bsc_name");
+            if (value != null) {
+                present.add(String.valueOf(value));
+            }
+        }
+        List<Map<String, Object>> merged = new ArrayList<>(groups);
+        all.stream()
+                .filter(name -> !present.contains(name))
+                .sorted()
+                .forEach(name -> {
+                    Map<String, Object> zero = new LinkedHashMap<>();
+                    zero.put("bsc_name", name);
+                    zero.put("count", 0);
+                    merged.add(zero);
+                });
+        return merged;
+    }
+
+    /** 台账近 3 年出现过的办事处名称，10 分钟内复用缓存 */
+    private List<String> allBscNames() {
+        long now = System.currentTimeMillis();
+        if (now - bscNameCacheAt < 10 * 60 * 1000L) {
+            return bscNameCache;
+        }
+        synchronized (this) {
+            now = System.currentTimeMillis();
+            if (now - bscNameCacheAt < 10 * 60 * 1000L) {
+                return bscNameCache;
+            }
+            List<String> names = fetchAllBscNames();
+            if (!names.isEmpty()) {
+                bscNameCache = names;
+                bscNameCacheAt = now;
+            }
+            return names;
+        }
+    }
+
+    private List<String> fetchAllBscNames() {
+        Map<String, Object> probe = new LinkedHashMap<>();
+        probe.put("type", "stats");
+        Map<String, Object> range = new LinkedHashMap<>();
+        range.put("field", "order_create");
+        range.put("start", LocalDate.now().minusYears(3).plusDays(1).toString());
+        range.put("end", LocalDate.now().toString());
+        probe.put("date_range", range);
+        probe.put("group_by", List.of("bsc_name"));
+        Map<String, Object> resp = client.query(probe);
+        if (code(resp) != 0) {
+            log.warn("[TruckWide] 查询办事处清单失败: {}", resp.get("msg"));
+            return List.of();
+        }
+        Object data = resp.get("data");
+        if (!(data instanceof Map)) {
+            return List.of();
+        }
+        List<String> names = new ArrayList<>();
+        for (Map<String, Object> group : castRows(((Map<?, ?>) data).get("groups"))) {
+            Object value = group.get("bsc_name");
+            if (value != null && !String.valueOf(value).isBlank()) {
+                names.add(String.valueOf(value));
+            }
+        }
+        return names;
     }
 
     // ==================== 请求构建 ====================

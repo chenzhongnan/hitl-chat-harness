@@ -16,12 +16,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -76,10 +79,16 @@ public class WorkspaceSessionStore {
 
     /**
      * 会话运行时状态存储：workspace/{agentName}/{userId}/{sessionId}/agent_state.json
+     *
+     * <p>会话段直接使用可读名称，让状态文件与 session.md 落在同一个会话目录；
+     * 首次创建时把 Harness 早先写入的 Base64URL 编码目录合并到可读目录。</p>
      */
     public AgentStateStore agentStateStore(String agentName) {
-        return agentStateStores.computeIfAbsent(agentName,
-                name -> new JsonFileAgentStateStore(root.resolve(safeSegment(name))));
+        return agentStateStores.computeIfAbsent(agentName, name -> {
+            Path agentDir = root.resolve(safeSegment(name));
+            mergeEncodedStateDirs(agentDir);
+            return new ReadableSessionStateStore(agentDir);
+        });
     }
 
     /**
@@ -131,14 +140,71 @@ public class WorkspaceSessionStore {
                 .append("- updatedAt: ").append(formatTime(updatedAt)).append("\n\n")
                 .append("## 对话记录\n\n");
         for (Map<String, String> message : messages) {
-            markdown.append(ROLE_HEADING).append(message.get("role")).append('\n')
+            StringBuilder heading = new StringBuilder(ROLE_HEADING).append(message.get("role"));
+            if (StringUtils.hasText(message.get("startedAt"))) {
+                heading.append(" · start=").append(message.get("startedAt"));
+            }
+            if (StringUtils.hasText(message.get("finishedAt"))) {
+                heading.append(" · end=").append(message.get("finishedAt"));
+            }
+            markdown.append(heading).append('\n')
                     .append(message.getOrDefault("text", "")).append("\n\n");
         }
         atomicWrite(sessionFile(agentName, userId, sessionId), markdown.toString());
     }
 
     /**
-     * 读取会话记忆，返回按顺序排列的 role / text 消息。
+     * 读取 Harness 会话事件流（只读）：workspace/{userId}/agents/{agentName}/sessions/{sessionId}.jsonl。
+     *
+     * <p>仅提取 type=message 的 user / assistant 文本消息，附带事件时间（epoch 毫秒），
+     * 用于旧版会话记忆缺少时间时的回填。</p>
+     */
+    public List<Map<String, String>> readTranscriptMessages(String agentName, String userId, String sessionId) {
+        Path file = root.resolve(safeSegment(userId))
+                .resolve("agents")
+                .resolve(safeSegment(agentName))
+                .resolve("sessions")
+                .resolve(safeSegment(sessionId) + ".jsonl");
+        if (!Files.isRegularFile(file)) {
+            return List.of();
+        }
+        List<Map<String, String>> messages = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        try {
+            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                JsonNode node = mapper.readTree(line);
+                if (!"message".equals(node.path("type").asText())) {
+                    continue;
+                }
+                String role = node.path("role").asText("").toLowerCase(Locale.ROOT);
+                String content = node.path("content").asText("");
+                JsonNode timestamp = node.get("timestamp");
+                if (!StringUtils.hasText(content) || timestamp == null || !timestamp.isNumber()) {
+                    continue;
+                }
+                if (!"user".equals(role) && !"assistant".equals(role)) {
+                    continue;
+                }
+                Map<String, String> item = new LinkedHashMap<>();
+                item.put("role", role);
+                item.put("text", content);
+                item.put("timestamp", String.valueOf((long) (timestamp.asDouble() * 1000L)));
+                messages.add(item);
+            }
+        } catch (IOException e) {
+            log.warn("读取会话事件流失败：{}", file, e);
+        } catch (RuntimeException e) {
+            log.warn("解析会话事件流失败：{}，{}", file, e.getMessage());
+        }
+        return messages;
+    }
+
+    /**
+     * 读取会话记忆，返回按顺序排列的 role / text 消息；
+     * 标题带时间信息时同时返回 startedAt、finishedAt，兼容旧版无时间的标题。
      */
     public List<Map<String, String>> readSession(String agentName, String userId, String sessionId) {
         Path file = sessionFile(agentName, userId, sessionId);
@@ -148,22 +214,55 @@ public class WorkspaceSessionStore {
         try {
             List<Map<String, String>> messages = new ArrayList<>();
             String role = null;
+            String startedAt = null;
+            String finishedAt = null;
             StringBuilder text = new StringBuilder();
             for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
-                if (line.startsWith(ROLE_HEADING)) {
-                    addMessage(messages, role, text);
-                    role = line.substring(ROLE_HEADING.length()).trim();
+                if (line.startsWith(ROLE_HEADING) && isMessageHeading(line.substring(ROLE_HEADING.length()))) {
+                    addMessage(messages, role, startedAt, finishedAt, text);
+                    String heading = line.substring(ROLE_HEADING.length()).trim();
+                    role = heading;
+                    startedAt = null;
+                    finishedAt = null;
+                    int separator = heading.indexOf(" · ");
+                    if (separator >= 0) {
+                        role = heading.substring(0, separator).trim();
+                        for (String part : heading.substring(separator + 3).split(" · ")) {
+                            int eq = part.indexOf('=');
+                            if (eq <= 0) {
+                                continue;
+                            }
+                            String key = part.substring(0, eq).trim();
+                            String value = part.substring(eq + 1).trim();
+                            if ("start".equals(key)) {
+                                startedAt = value;
+                            } else if ("end".equals(key)) {
+                                finishedAt = value;
+                            }
+                        }
+                    }
                     text.setLength(0);
                 } else if (role != null) {
                     text.append(line).append('\n');
                 }
             }
-            addMessage(messages, role, text);
+            addMessage(messages, role, startedAt, finishedAt, text);
             return messages;
         } catch (IOException e) {
             log.warn("读取会话记忆失败：{}", file, e);
             return List.of();
         }
+    }
+
+    /**
+     * 只把写入端生成的 “role · start=…” 标题识别为消息边界，
+     * 避免正文里的 Markdown 小标题（如 “### 汇总表”）被误判为一条消息。
+     */
+    private static boolean isMessageHeading(String heading) {
+        int separator = heading.indexOf(" · ");
+        String role = (separator >= 0 ? heading.substring(0, separator) : heading).trim();
+        return "user".equals(role) || "assistant".equals(role) || "tool".equals(role)
+                || "system".equals(role) || "你".equals(role) || "助手".equals(role);
     }
 
     /**
@@ -253,6 +352,71 @@ public class WorkspaceSessionStore {
         // Harness 会话事件目录
         deleted += deleteChildren(stateSessionsDir(agentName, userId), Set.of());
         return deleted;
+    }
+
+    /**
+     * 删除最后修改时间早于保留期限的会话目录，并清理空的用户目录、agent 目录。
+     *
+     * <p>只处理本项目写入的 {@code session.md} 会话目录；Harness 自身的
+     * memory 归档与旧会话转写由 Harness 的维护中间件按 {@code harness.memory.retention-days} 处理。</p>
+     *
+     * @param retentionDays 保留天数，小于等于 0 时不清理
+     * @return 删除的会话数量
+     */
+    public int cleanupExpiredSessions(int retentionDays) {
+        if (retentionDays <= 0) {
+            return 0;
+        }
+        long cutoff = System.currentTimeMillis() - Duration.ofDays(retentionDays).toMillis();
+        List<Path> expiredDirs = new ArrayList<>();
+        try (Stream<Path> paths = Files.walk(root, 4)) {
+            paths.filter(Files::isRegularFile)
+                    .filter(path -> SESSION_FILE_NAME.equals(path.getFileName().toString()))
+                    .map(Path::getParent)
+                    .filter(dir -> latestModified(dir) < cutoff)
+                    .forEach(expiredDirs::add);
+        } catch (IOException e) {
+            log.warn("扫描过期会话失败：{}", root, e);
+            return 0;
+        }
+
+        int deleted = 0;
+        for (Path sessionDir : expiredDirs) {
+            if (!deleteRecursively(sessionDir)) {
+                continue;
+            }
+            deleted++;
+            Path userDir = sessionDir.getParent();
+            if (root.equals(userDir)) {
+                continue;
+            }
+            deleteIfEmpty(userDir);
+            Path agentDir = userDir.getParent();
+            if (!root.equals(agentDir)) {
+                deleteIfEmpty(agentDir);
+            }
+        }
+        return deleted;
+    }
+
+    /**
+     * 目录内文件的最新修改时间；读取失败时返回当前时间，避免误删。
+     */
+    private static long latestModified(Path dir) {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(Files::isRegularFile)
+                    .mapToLong(file -> {
+                        try {
+                            return Files.getLastModifiedTime(file).toMillis();
+                        } catch (IOException e) {
+                            return 0L;
+                        }
+                    })
+                    .max()
+                    .orElseGet(System::currentTimeMillis);
+        } catch (IOException e) {
+            return System.currentTimeMillis();
+        }
     }
 
     /**
@@ -350,14 +514,25 @@ public class WorkspaceSessionStore {
         return sessionIds;
     }
 
-    private static void addMessage(List<Map<String, String>> messages, String role, StringBuilder text) {
+    private static void addMessage(List<Map<String, String>> messages, String role,
+                                   String startedAt, String finishedAt, StringBuilder text) {
         if (!StringUtils.hasText(role)) {
             return;
         }
         String content = text.toString().strip();
-        if (!content.isEmpty()) {
-            messages.add(Map.of("role", role.toLowerCase(Locale.ROOT), "text", content));
+        if (content.isEmpty()) {
+            return;
         }
+        Map<String, String> message = new LinkedHashMap<>();
+        message.put("role", role.toLowerCase(Locale.ROOT));
+        message.put("text", content);
+        if (StringUtils.hasText(startedAt)) {
+            message.put("startedAt", startedAt);
+        }
+        if (StringUtils.hasText(finishedAt)) {
+            message.put("finishedAt", finishedAt);
+        }
+        messages.add(message);
     }
 
     private static String formatTime(long epochMillis) {
@@ -387,6 +562,9 @@ public class WorkspaceSessionStore {
         }
     }
 
+    /**
+    * 递归删除目录及其所有子项。
+     */
     private static boolean deleteRecursively(Path dir) {
         try (Stream<Path> paths = Files.walk(dir)) {
             List<Path> ordered = paths.sorted(Comparator.reverseOrder()).toList();
@@ -405,6 +583,9 @@ public class WorkspaceSessionStore {
         }
     }
 
+    /**
+     * 删除空目录。
+     */
     private static void deleteIfEmpty(Path dir) {
         if (dir == null || !Files.isDirectory(dir)) {
             return;
@@ -435,6 +616,111 @@ public class WorkspaceSessionStore {
                     return;
                 }
             }
+        }
+    }
+
+    /**
+     * 会话状态目录使用可读名称：用户段沿用 Harness 的 Base64URL 规则，
+     * 会话段直接使用可读名称，与 session.md 目录保持一致。
+     */
+    private static final class ReadableSessionStateStore extends JsonFileAgentStateStore {
+
+        private static final Pattern SAFE_FILENAME_PATTERN = Pattern.compile("^[a-zA-Z0-9_\\-.]+$");
+
+        private final Path agentDirectory;
+
+        private ReadableSessionStateStore(Path agentDirectory) {
+            super(agentDirectory);
+            this.agentDirectory = agentDirectory;
+        }
+
+        @Override
+        protected Path getSessionDir(String userId, String sessionId) {
+            if (sessionId == null || sessionId.isBlank()) {
+                throw new IllegalArgumentException("sessionId must not be blank");
+            }
+            String user = userId == null || userId.isBlank() ? "__anon__" : userId;
+            String userSegment = SAFE_FILENAME_PATTERN.matcher(user).matches()
+                    ? user
+                    : Base64.getUrlEncoder().withoutPadding()
+                            .encodeToString(user.getBytes(StandardCharsets.UTF_8));
+            return agentDirectory.resolve(userSegment).resolve(safeSegment(sessionId));
+        }
+    }
+
+    /**
+     * 把旧的 Base64URL 状态目录（含中文等非 ASCII 会话 ID）合并到可读会话目录。
+     * 只处理已有 agent_state.json、且目标可读目录已存在的项，ASCII 会话目录不受影响。
+     */
+    private void mergeEncodedStateDirs(Path agentDir) {
+        if (!Files.isDirectory(agentDir)) {
+            return;
+        }
+        try (Stream<Path> userDirs = Files.list(agentDir)) {
+            for (Path userDir : (Iterable<Path>) userDirs.filter(Files::isDirectory)::iterator) {
+                mergeUserStateDirs(userDir);
+            }
+        } catch (IOException e) {
+            log.warn("合并会话状态目录失败：{}", agentDir, e);
+        }
+    }
+
+    private void mergeUserStateDirs(Path userDir) {
+        try (Stream<Path> sessionDirs = Files.list(userDir)) {
+            for (Path stateDir : (Iterable<Path>) sessionDirs.filter(Files::isDirectory)::iterator) {
+                mergeEncodedStateDir(stateDir);
+            }
+        } catch (IOException e) {
+            log.warn("合并会话状态目录失败：{}", userDir, e);
+        }
+    }
+
+    private void mergeEncodedStateDir(Path stateDir) {
+        if (!Files.isRegularFile(stateDir.resolve("agent_state.json"))) {
+            return;
+        }
+        String sessionId = decodeEncodedSessionId(stateDir.getFileName().toString());
+        if (sessionId == null) {
+            return;
+        }
+        Path targetDir = stateDir.getParent().resolve(safeSegment(sessionId));
+        if (targetDir.equals(stateDir) || !Files.isDirectory(targetDir)
+                || Files.isRegularFile(targetDir.resolve("agent_state.json"))) {
+            return;
+        }
+        try {
+            try (Stream<Path> files = Files.list(stateDir)) {
+                for (Path file : (Iterable<Path>) files.filter(Files::isRegularFile)::iterator) {
+                    Files.move(file, targetDir.resolve(file.getFileName().toString()),
+                            StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+            deleteIfEmpty(stateDir);
+            deleteIfEmpty(stateDir.getParent());
+            log.info("会话状态目录已合并到可读目录：{} -> {}",
+                    stateDir.getFileName(), targetDir.getFileName());
+        } catch (IOException e) {
+            log.warn("合并会话状态目录失败：{}", stateDir, e);
+        }
+    }
+
+    /**
+     * 仅识别 Harness 对非安全名称的 Base64URL 编码目录；普通 ASCII 会话名解码后
+     * 不是非 ASCII 文本或无法原样回编码，会被排除。
+     */
+    private static String decodeEncodedSessionId(String dirName) {
+        try {
+            String decoded = new String(Base64.getUrlDecoder().decode(dirName), StandardCharsets.UTF_8);
+            boolean printable = decoded.chars().allMatch(c -> c >= 0x20 && c != 0x7F);
+            boolean nonAscii = decoded.chars().anyMatch(c -> c > 0x7F);
+            if (!printable || !nonAscii) {
+                return null;
+            }
+            String encoded = Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(decoded.getBytes(StandardCharsets.UTF_8));
+            return encoded.equals(dirName) ? decoded : null;
+        } catch (IllegalArgumentException e) {
+            return null;
         }
     }
 
