@@ -1,8 +1,12 @@
 package cn.czn.agentscope.example.hitlchat.service;
 
 import cn.czn.agentscope.example.hitlchat.dto.ChatEvent;
+import cn.czn.agentscope.example.hitlchat.dto.LocalApiToolConfig;
+import cn.czn.agentscope.example.hitlchat.dto.McpServer;
 import cn.czn.agentscope.example.hitlchat.hook.ToolConfirmationHook;
 import cn.czn.agentscope.example.hitlchat.prompt.AgentPrompts;
+import cn.czn.agentscope.example.hitlchat.repository.LocalApiToolRepository;
+import cn.czn.agentscope.example.hitlchat.repository.McpServerRepository;
 import cn.czn.agentscope.example.hitlchat.tool.HttpApiTool;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -166,6 +170,13 @@ public class AgentService {
     private final Toolkit toolkit;
 
     /**
+     * MCP 与本地工具均归属到创建人，组装 Agent 时按当前用户裁剪工具集
+     */
+    private final McpServerRepository mcpServerRepository;
+
+    private final LocalApiToolRepository localApiToolRepository;
+
+    /**
      * 记录 MCP / 本地 API 工具的最近执行情况
      */
     private final ToolUsageRecorder toolUsageRecorder;
@@ -200,7 +211,7 @@ public class AgentService {
     private volatile Map<String, String> harnessToolDescriptions = Map.of();
 
     public HarnessAgent createAgent(String modelType, String userId, String sessionId, String userMessage) {
-        HarnessAgent agent = buildAgent(resolveModel(modelType), userMessage);
+        HarnessAgent agent = buildAgent(resolveModel(modelType), userMessage, userId);
         handleAgent(agent, userId, sessionId);
         // 历史会话的 AgentState 中保存的是旧的 default 权限模式，加载后会覆盖构建期配置，这里统一替换
         agent.setPermissionMode(userId, sessionId, PermissionMode.BYPASS);
@@ -214,7 +225,7 @@ public class AgentService {
      * BYPASS 权限模式。Harness 新增：工作区上下文（AGENTS.md / knowledge / MEMORY.md）、
      * 长期记忆、会话压缩、skills、子代理。</p>
      */
-    private HarnessAgent buildAgent(Model model, String userMessage) {
+    private HarnessAgent buildAgent(Model model, String userMessage, String creator) {
         return HarnessAgent.builder()
                 //agent name是必填项，如果不存在会报错
                 .name(AGENT_NAME)
@@ -224,7 +235,7 @@ public class AgentService {
                 //model是线程安全的，不需要每次调用createAgent方法时都创建一个新的model
                 .model(model)
                 //toolkit不是线程安全的，每次调用createAgent方法时，都需要使用copy()方法创建一个新的toolkit
-                .toolkit(toolkit.copy())
+                .toolkit(toolkitFor(creator))
                 .stateStore(sessionStore())
                 // 危险工具执行前挂起，等待用户确认（与原项目一致的 HITL 中间件）
                 .middleware(new ToolConfirmationHook(dangerousToolStore.all()))
@@ -270,12 +281,39 @@ public class AgentService {
     }
 
     /**
+     * 按创建人裁剪工具集：MCP 服务与本地 API 工具只保留当前用户创建的，内置工具不受影响。
+     * creator 为空（启动探针）时返回全量副本。
+     */
+    private Toolkit toolkitFor(String creator) {
+        Toolkit scoped = toolkit.copy();
+        if (!StringUtils.hasText(creator)) {
+            return scoped;
+        }
+        Map<String, String> owners = new HashMap<>();
+        for (McpServer server : mcpServerRepository.findAll()) {
+            owners.put("mcp-" + server.getId(), server.getCreatedBy());
+        }
+        for (LocalApiToolConfig config : localApiToolRepository.findAll()) {
+            owners.put(config.getName(), config.getCreatedBy());
+        }
+        for (String toolName : new ArrayList<>(scoped.getToolNames())) {
+            AgentTool tool = scoped.getTool(toolName);
+            String owner = tool instanceof McpTool mcpTool
+                    ? owners.get(mcpTool.getClientName()) : owners.get(toolName);
+            if (owner != null && !owner.equals(creator)) {
+                scoped.removeTool(toolName);
+            }
+        }
+        return scoped;
+    }
+
+    /**
      * 启动时构建一个探针 Agent，采集 Harness 内置工具（技能、记忆等）的名称与描述。
      * 探针只读取工具清单，不会发起模型调用或会话请求。
      */
     @PostConstruct
     void initHarnessToolCatalog() {
-        try (HarnessAgent probe = buildAgent(resolveModel("DASHSCOPE"), "")) {
+        try (HarnessAgent probe = buildAgent(resolveModel("DASHSCOPE"), "", null)) {
             Map<String, String> descriptions = new LinkedHashMap<>();
             for (String toolName : probe.getToolkit().getToolNames()) {
                 AgentTool tool = probe.getToolkit().getTool(toolName);
@@ -468,10 +506,15 @@ public class AgentService {
             case ToolResultEndEvent e -> {
                 StringBuilder result = toolResults.remove(e.getToolCallId());
                 String content = result == null ? "" : result.toString();
-                toolUsageRecorder.record(e.getToolCallName(), e.getState(), content);
+                // 部分工具把失败包装成正常文本返回（框架状态仍是 SUCCESS），按内容修正状态
+                ToolResultState state = e.getState();
+                if (reportsFailure(content) && state != ToolResultState.ERROR) {
+                    state = ToolResultState.ERROR;
+                }
+                toolUsageRecorder.record(e.getToolCallName(), state, content);
                 yield ChatEvent.toolResult(e.getToolCallId(), e.getToolCallName(),
                                 content,
-                                e.getState() == null ? null : e.getState().name())
+                                state == null ? null : state.name())
                         .withSource(e.getClass().getSimpleName());
             }
             // 最终结果：完整文本，incremental=false（等价旧 API 的 !event.isLast()）
@@ -954,8 +997,9 @@ public class AgentService {
      */
     public List<Map<String, Object>> getToolNames() {
         Map<String, String> tools = new LinkedHashMap<>(harnessToolDescriptions);
-        for (String toolName : toolkit.getToolNames()) {
-            AgentTool tool = toolkit.getTool(toolName);
+        Toolkit scoped = toolkitFor(UserContext.get());
+        for (String toolName : scoped.getToolNames()) {
+            AgentTool tool = scoped.getTool(toolName);
             if (tool != null) {
                 tools.put(toolName, tool.getDescription());
             }
@@ -1005,8 +1049,9 @@ public class AgentService {
      */
     public List<Map<String, Object>> getSchedulableTools() {
         List<Map<String, Object>> tools = new ArrayList<>();
-        for (String toolName : toolkit.getToolNames()) {
-            AgentTool tool = toolkit.getTool(toolName);
+        Toolkit scoped = toolkitFor(UserContext.get());
+        for (String toolName : scoped.getToolNames()) {
+            AgentTool tool = scoped.getTool(toolName);
             if (tool == null || dangerousToolStore.isDangerous(toolName)) {
                 continue;
             }
@@ -1209,7 +1254,7 @@ public class AgentService {
                 // 保留原文继续按前缀判断
             }
         }
-        if (text.startsWith("查询失败：") || text.contains("Token 未配置或已过期")) {
+        if (isFailureText(text)) {
             return true;
         }
         // 部分接口以 HTTP 200 返回业务错误码，例如 {"code":401,"msg":"后端返回空响应"}
@@ -1232,6 +1277,31 @@ public class AgentService {
             }
         }
         return false;
+    }
+
+    /**
+     * 工具失败文本前缀：各工具把调用失败包装成正常返回值时统一使用这些前缀，
+     * 前端 chat-api.js 的 toolResultFailed 使用同一套规则。
+     */
+    private static final List<String> FAILURE_PREFIXES = List.of(
+            "查询失败：",
+            "定位参数缺失：",
+            "本地 API 调用失败：",
+            "本地 API 返回 HTTP ",
+            "本地系统接口调用失败：",
+            "参数错误：",
+            "参数 keyword 不能为空");
+
+    private static boolean isFailureText(String text) {
+        if (!StringUtils.hasText(text)) {
+            return false;
+        }
+        for (String prefix : FAILURE_PREFIXES) {
+            if (text.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return text.contains("Token 未配置或已过期");
     }
 
     /**

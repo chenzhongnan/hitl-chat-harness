@@ -2,6 +2,7 @@ package cn.czn.agentscope.example.hitlchat.controller;
 
 import cn.czn.agentscope.example.hitlchat.dto.LocalApiToolConfig;
 import cn.czn.agentscope.example.hitlchat.service.LocalApiToolService;
+import cn.czn.agentscope.example.hitlchat.service.UserContext;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -30,13 +31,14 @@ public class LocalApiToolController {
 
     @GetMapping
     public List<LocalApiToolConfig> list() {
-        return localApiToolService.list();
+        return localApiToolService.list(UserContext.require());
     }
 
     @PostMapping
     public ResponseEntity<?> add(@RequestBody LocalApiToolConfig config) {
         try {
-            return ResponseEntity.status(HttpStatus.CREATED).body(localApiToolService.add(config));
+            return ResponseEntity.status(HttpStatus.CREATED)
+                    .body(localApiToolService.add(config, UserContext.require()));
         } catch (IllegalArgumentException | IllegalStateException e) {
             return ResponseEntity.badRequest().body(Map.of("error", errorMessage(e)));
         }
@@ -45,7 +47,7 @@ public class LocalApiToolController {
     @PutMapping("/{id}")
     public ResponseEntity<?> update(@PathVariable("id") long id, @RequestBody LocalApiToolConfig config) {
         try {
-            return ResponseEntity.ok(localApiToolService.update(id, config));
+            return ResponseEntity.ok(localApiToolService.update(id, config, UserContext.require()));
         } catch (IllegalArgumentException | IllegalStateException e) {
             return ResponseEntity.badRequest().body(Map.of("error", errorMessage(e)));
         }
@@ -54,7 +56,7 @@ public class LocalApiToolController {
     @DeleteMapping("/{id}")
     public ResponseEntity<?> delete(@PathVariable("id") long id) {
         try {
-            localApiToolService.delete(id);
+            localApiToolService.delete(id, UserContext.require());
             return ResponseEntity.ok(Map.of("deleted", id));
         } catch (IllegalArgumentException | IllegalStateException e) {
             return ResponseEntity.badRequest().body(Map.of("error", errorMessage(e)));

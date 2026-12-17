@@ -37,4 +37,14 @@ public class ScheduledTaskRunLog {
      * 任务配置的最多重试次数
      */
     private Integer retryMaxTimes;
+
+    /**
+     * 创建人
+     */
+    private String createdBy;
+
+    /**
+     * 修改人
+     */
+    private String updatedBy;
 }

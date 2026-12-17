@@ -68,13 +68,15 @@ public class LocalApiToolService implements ApplicationRunner {
         }
     }
 
-    public List<LocalApiToolConfig> list() {
-        return repository.findAll();
+    public List<LocalApiToolConfig> list(String creator) {
+        return repository.findAllByCreator(creator);
     }
 
-    public synchronized LocalApiToolConfig add(LocalApiToolConfig config) {
+    public synchronized LocalApiToolConfig add(LocalApiToolConfig config, String creator) {
         normalize(config);
         validate(config);
+        config.setCreatedBy(creator);
+        config.setUpdatedBy(creator);
         if (repository.findByName(config.getName()).isPresent()) {
             throw new IllegalArgumentException("工具名称已存在：" + config.getName());
         }
@@ -92,12 +94,17 @@ public class LocalApiToolService implements ApplicationRunner {
         return config;
     }
 
-    public synchronized LocalApiToolConfig update(long id, LocalApiToolConfig config) {
+    public synchronized LocalApiToolConfig update(long id, LocalApiToolConfig config, String creator) {
         LocalApiToolConfig existing = repository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("API 工具不存在：" + id));
+        if (!creator.equals(existing.getCreatedBy())) {
+            throw new IllegalArgumentException("API 工具不存在：" + id);
+        }
         normalize(config);
         validate(config);
         config.setId(id);
+        config.setCreatedBy(existing.getCreatedBy());
+        config.setUpdatedBy(creator);
         repository.findByName(config.getName())
                 .filter(other -> !other.getId().equals(id))
                 .ifPresent(other -> {
@@ -136,9 +143,12 @@ public class LocalApiToolService implements ApplicationRunner {
         return config;
     }
 
-    public synchronized void delete(long id) {
+    public synchronized void delete(long id, String creator) {
         LocalApiToolConfig existing = repository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("API 工具不存在：" + id));
+        if (!creator.equals(existing.getCreatedBy())) {
+            throw new IllegalArgumentException("API 工具不存在：" + id);
+        }
         boolean wasRegistered = registeredNames.contains(existing.getName());
         if (wasRegistered) {
             unregister(existing);

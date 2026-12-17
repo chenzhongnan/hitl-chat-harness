@@ -6,6 +6,9 @@ import io.agentscope.core.tool.ToolParam;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -13,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 供 LLM 调用的车辆宽表问数工具（get/search/stats 三合一入口）。
@@ -23,6 +27,20 @@ import java.util.Set;
 public class TruckWideTools {
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+
+    /** 宽表返回的 ISO 时间，如 2025-10-28T14:38:30.000+0000 */
+    private static final Pattern ISO_TIME = Pattern.compile(
+            "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?([+-]\\d{4}|Z)");
+
+    private static final DateTimeFormatter ISO_TIME_FORMATTER =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSZ");
+
+    private static final DateTimeFormatter ISO_TIME_FORMATTER_NO_MILLIS =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ssZ");
+
+    /** 送模型前统一转换为北京时间，避免模型转述成原始 ISO 串 */
+    private static final DateTimeFormatter DISPLAY_TIME_FORMATTER =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Shanghai"));
 
     private final TruckWideClient client;
     /** 明细清单送入模型的最大行数 */
@@ -491,9 +509,32 @@ public class TruckWideTools {
             if (sb.length() > 0) {
                 sb.append("，");
             }
-            sb.append(k).append('=').append(v);
+            sb.append(k).append('=').append(displayValue(v));
         }
         return sb.length() == 0 ? "(无摘要字段)" : sb.toString();
+    }
+
+    /**
+     * 宽表返回的时间（如 2025-10-28T14:38:30.000+0000）统一转为北京时间，
+     * 其它值原样输出，避免模型把原始 ISO 串直接转述给用户。
+     */
+    private String displayValue(Object value) {
+        if (value == null) {
+            return "";
+        }
+        String text = String.valueOf(value);
+        if (!ISO_TIME.matcher(text).matches()) {
+            return text;
+        }
+        for (DateTimeFormatter formatter : List.of(ISO_TIME_FORMATTER, ISO_TIME_FORMATTER_NO_MILLIS)) {
+            try {
+                return DISPLAY_TIME_FORMATTER.format(OffsetDateTime.parse(text, formatter));
+            } catch (Exception ignored) {
+                // 尝试下一种格式
+            }
+        }
+        log.debug("[TruckWide] 时间格式化失败，保留原始值: {}", text);
+        return text;
     }
 
     /** 统计组行：维度值 + count + 金额指标 */

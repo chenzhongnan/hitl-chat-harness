@@ -34,10 +34,12 @@ public class ScheduledTaskRepository {
 
     private static final String TASK_COLUMNS = "id, name, target_type, handler, purpose, cron, zone, params,"
             + " notify_user_id, notify_session_id, retry_enabled, retry_interval_minutes, retry_max_times,"
-            + " enabled, last_run_at, last_status, last_message, next_run_at, created_at, updated_at";
+            + " enabled, last_run_at, last_status, last_message, next_run_at,"
+            + " created_by, updated_by, created_at, updated_at";
 
     private static final String LOG_COLUMNS =
-            "id, task_id, started_at, finished_at, status, message, retry_attempt, retry_max_times";
+            "id, task_id, started_at, finished_at, status, message, retry_attempt, retry_max_times,"
+                    + " created_by, updated_by";
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -66,11 +68,13 @@ public class ScheduledTaskRepository {
                     + " last_status VARCHAR(16) NULL COMMENT '最近执行状态：RUNNING/SUCCESS/FAILED',"
                     + " last_message VARCHAR(500) NULL COMMENT '最近执行结果说明',"
                     + " next_run_at DATETIME NULL COMMENT '下次预计执行时间',"
+                    + " created_by VARCHAR(128) NOT NULL DEFAULT '' COMMENT '创建人',"
+                    + " updated_by VARCHAR(128) NOT NULL DEFAULT '' COMMENT '修改人',"
                     + " created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',"
                     + " updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"
                     + " ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',"
                     + " PRIMARY KEY (id),"
-                    + " UNIQUE KEY uk_scheduled_task_name (name)"
+                    + " UNIQUE KEY uk_scheduled_task_creator_name (created_by, name)"
                     + ") ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '动态定时任务'");
             ensureColumn("scheduled_task", "target_type",
                     "ALTER TABLE scheduled_task ADD COLUMN target_type VARCHAR(16) NOT NULL DEFAULT 'HANDLER'"
@@ -93,6 +97,13 @@ public class ScheduledTaskRepository {
             ensureColumn("scheduled_task", "retry_max_times",
                     "ALTER TABLE scheduled_task ADD COLUMN retry_max_times INT NOT NULL DEFAULT 3"
                             + " COMMENT '最多重试次数' AFTER retry_interval_minutes");
+            ensureColumn("scheduled_task", "created_by",
+                    "ALTER TABLE scheduled_task ADD COLUMN created_by VARCHAR(128) NOT NULL DEFAULT ''"
+                            + " COMMENT '创建人' AFTER next_run_at");
+            ensureColumn("scheduled_task", "updated_by",
+                    "ALTER TABLE scheduled_task ADD COLUMN updated_by VARCHAR(128) NOT NULL DEFAULT ''"
+                            + " COMMENT '修改人' AFTER created_by");
+            replaceTaskNameUniqueIndex();
             jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS scheduled_task_run_log ("
                     + " id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',"
                     + " task_id BIGINT UNSIGNED NOT NULL COMMENT '任务主键',"
@@ -102,6 +113,8 @@ public class ScheduledTaskRepository {
                     + " message LONGTEXT NULL COMMENT '执行结果说明',"
                     + " retry_attempt INT NOT NULL DEFAULT 0 COMMENT '重试序号，0 为正常执行',"
                     + " retry_max_times INT NOT NULL DEFAULT 0 COMMENT '最多重试次数',"
+                    + " created_by VARCHAR(128) NOT NULL DEFAULT '' COMMENT '创建人',"
+                    + " updated_by VARCHAR(128) NOT NULL DEFAULT '' COMMENT '修改人',"
                     + " PRIMARY KEY (id),"
                     + " KEY idx_scheduled_task_run_log_task (task_id, started_at)"
                     + ") ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '定时任务执行日志'");
@@ -111,6 +124,12 @@ public class ScheduledTaskRepository {
             ensureColumn("scheduled_task_run_log", "retry_max_times",
                     "ALTER TABLE scheduled_task_run_log ADD COLUMN retry_max_times INT NOT NULL DEFAULT 0"
                             + " COMMENT '最多重试次数' AFTER retry_attempt");
+            ensureColumn("scheduled_task_run_log", "created_by",
+                    "ALTER TABLE scheduled_task_run_log ADD COLUMN created_by VARCHAR(128) NOT NULL DEFAULT ''"
+                            + " COMMENT '创建人' AFTER retry_max_times");
+            ensureColumn("scheduled_task_run_log", "updated_by",
+                    "ALTER TABLE scheduled_task_run_log ADD COLUMN updated_by VARCHAR(128) NOT NULL DEFAULT ''"
+                            + " COMMENT '修改人' AFTER created_by");
             ensureLogMessageLongText();
         } catch (Exception e) {
             log.warn("定时任务表不可用，请先执行 docs/mcp-mysql.sql 中的 scheduled_task 建表语句：{}",
@@ -120,6 +139,14 @@ public class ScheduledTaskRepository {
 
     public List<ScheduledTask> findAll() {
         return jdbcTemplate.query("SELECT " + TASK_COLUMNS + " FROM scheduled_task ORDER BY id", this::mapTaskRow);
+    }
+
+    /**
+     * 指定创建人可见的定时任务。
+     */
+    public List<ScheduledTask> findAllByCreator(String creator) {
+        return jdbcTemplate.query("SELECT " + TASK_COLUMNS + " FROM scheduled_task WHERE created_by = ? ORDER BY id",
+                this::mapTaskRow, creator);
     }
 
     public List<ScheduledTask> findEnabled() {
@@ -142,6 +169,17 @@ public class ScheduledTaskRepository {
     }
 
     /**
+     * 按任务名与创建人查询，用于创建人范围内的重名校验。
+     */
+    public Optional<ScheduledTask> findByNameAndCreator(String name, String creator) {
+        return jdbcTemplate.query(
+                        "SELECT " + TASK_COLUMNS + " FROM scheduled_task WHERE name = ? AND created_by = ?",
+                        this::mapTaskRow, name, creator)
+                .stream()
+                .findFirst();
+    }
+
+    /**
      * 新增任务，返回数据库生成的主键。
      */
     public long insert(ScheduledTask task) {
@@ -150,8 +188,8 @@ public class ScheduledTaskRepository {
             PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO scheduled_task (name, target_type, handler, purpose, cron, zone, params,"
                             + " notify_user_id, notify_session_id, retry_enabled, retry_interval_minutes,"
-                            + " retry_max_times, enabled)"
-                            + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            + " retry_max_times, enabled, created_by, updated_by)"
+                            + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             statement.setString(1, task.getName());
             statement.setString(2, task.getTargetType());
@@ -166,6 +204,8 @@ public class ScheduledTaskRepository {
             statement.setInt(11, task.getRetryIntervalMinutes() == null ? 5 : task.getRetryIntervalMinutes());
             statement.setInt(12, task.getRetryMaxTimes() == null ? 3 : task.getRetryMaxTimes());
             statement.setBoolean(13, !Boolean.FALSE.equals(task.getEnabled()));
+            statement.setString(14, task.getCreatedBy());
+            statement.setString(15, task.getUpdatedBy());
             return statement;
         }, keyHolder);
         Number key = keyHolder.getKey();
@@ -176,14 +216,14 @@ public class ScheduledTaskRepository {
         return jdbcTemplate.update(
                 "UPDATE scheduled_task SET name = ?, target_type = ?, handler = ?, purpose = ?, cron = ?, zone = ?,"
                         + " params = ?, notify_user_id = ?, notify_session_id = ?, retry_enabled = ?,"
-                        + " retry_interval_minutes = ?, retry_max_times = ?, enabled = ?"
+                        + " retry_interval_minutes = ?, retry_max_times = ?, enabled = ?, updated_by = ?"
                         + " WHERE id = ?",
                 task.getName(), task.getTargetType(), task.getHandler(), task.getPurpose(), task.getCron(),
                 task.getZone(), task.getParams(), task.getNotifyUserId(), task.getNotifySessionId(),
                 Boolean.TRUE.equals(task.getRetryEnabled()),
                 task.getRetryIntervalMinutes() == null ? 5 : task.getRetryIntervalMinutes(),
                 task.getRetryMaxTimes() == null ? 3 : task.getRetryMaxTimes(),
-                !Boolean.FALSE.equals(task.getEnabled()), task.getId());
+                !Boolean.FALSE.equals(task.getEnabled()), task.getUpdatedBy(), task.getId());
     }
 
     /**
@@ -243,18 +283,21 @@ public class ScheduledTaskRepository {
     /**
      * 新增一条执行日志，状态初始为 RUNNING。
      */
-    public long insertLog(long taskId, LocalDateTime startedAt, int retryAttempt, int retryMaxTimes) {
+    public long insertLog(long taskId, LocalDateTime startedAt, int retryAttempt, int retryMaxTimes,
+                          String creator) {
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(connection -> {
             PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO scheduled_task_run_log"
-                            + " (task_id, started_at, status, retry_attempt, retry_max_times)"
-                            + " VALUES (?, ?, 'RUNNING', ?, ?)",
+                            + " (task_id, started_at, status, retry_attempt, retry_max_times, created_by, updated_by)"
+                            + " VALUES (?, ?, 'RUNNING', ?, ?, ?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             statement.setLong(1, taskId);
             statement.setTimestamp(2, Timestamp.valueOf(startedAt));
             statement.setInt(3, retryAttempt);
             statement.setInt(4, retryMaxTimes);
+            statement.setString(5, creator);
+            statement.setString(6, creator);
             return statement;
         }, keyHolder);
         Number key = keyHolder.getKey();
@@ -316,6 +359,8 @@ public class ScheduledTaskRepository {
         task.setLastStatus(resultSet.getString("last_status"));
         task.setLastMessage(resultSet.getString("last_message"));
         task.setNextRunAt(toLocalDateTime(resultSet.getTimestamp("next_run_at")));
+        task.setCreatedBy(resultSet.getString("created_by"));
+        task.setUpdatedBy(resultSet.getString("updated_by"));
         task.setCreatedAt(toLocalDateTime(resultSet.getTimestamp("created_at")));
         task.setUpdatedAt(toLocalDateTime(resultSet.getTimestamp("updated_at")));
         TaskSchedule.fillFromCron(task);
@@ -338,6 +383,32 @@ public class ScheduledTaskRepository {
             }
         } catch (Exception e) {
             log.warn("升级定时任务日志表 message 列失败：{}", e.getMessage());
+        }
+    }
+
+    /**
+     * 旧表升级：把任务名全局唯一改为（创建人, 任务名）唯一，允许不同用户使用同名任务。
+     */
+    private void replaceTaskNameUniqueIndex() {
+        try {
+            Integer oldCount = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE()"
+                            + " AND table_name = 'scheduled_task' AND index_name = 'uk_scheduled_task_name'",
+                    Integer.class);
+            if (oldCount != null && oldCount > 0) {
+                jdbcTemplate.execute("ALTER TABLE scheduled_task DROP INDEX uk_scheduled_task_name");
+                log.info("定时任务表已移除旧唯一索引 uk_scheduled_task_name");
+            }
+            Integer newCount = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE()"
+                            + " AND table_name = 'scheduled_task'"
+                            + " AND index_name = 'uk_scheduled_task_creator_name'", Integer.class);
+            if (newCount == null || newCount == 0) {
+                jdbcTemplate.execute("ALTER TABLE scheduled_task"
+                        + " ADD UNIQUE KEY uk_scheduled_task_creator_name (created_by, name)");
+            }
+        } catch (Exception e) {
+            log.warn("升级定时任务表唯一索引失败：{}", e.getMessage());
         }
     }
 
@@ -369,6 +440,8 @@ public class ScheduledTaskRepository {
         log.setMessage(resultSet.getString("message"));
         log.setRetryAttempt(resultSet.getInt("retry_attempt"));
         log.setRetryMaxTimes(resultSet.getInt("retry_max_times"));
+        log.setCreatedBy(resultSet.getString("created_by"));
+        log.setUpdatedBy(resultSet.getString("updated_by"));
         return log;
     }
 

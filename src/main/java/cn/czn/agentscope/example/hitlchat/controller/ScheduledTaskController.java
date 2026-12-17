@@ -6,6 +6,7 @@ import cn.czn.agentscope.example.hitlchat.job.DynamicTaskScheduler;
 import cn.czn.agentscope.example.hitlchat.job.ScheduledTaskHandler;
 import cn.czn.agentscope.example.hitlchat.repository.ScheduledTaskRepository;
 import cn.czn.agentscope.example.hitlchat.service.AgentService;
+import cn.czn.agentscope.example.hitlchat.service.UserContext;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.ApplicationContext;
 import org.springframework.http.HttpStatus;
@@ -49,7 +50,8 @@ public class ScheduledTaskController {
 
     @GetMapping
     public List<ScheduledTask> list() {
-        List<ScheduledTask> tasks = repository.findAll();
+        String user = UserContext.require();
+        List<ScheduledTask> tasks = repository.findAllByCreator(user);
         // 服务重启或调度异常后自愈：过去的下次执行时间重新计算，缺失调度的补注册
         for (ScheduledTask task : tasks) {
             scheduler.ensureSchedule(task);
@@ -85,7 +87,12 @@ public class ScheduledTaskController {
     @PostMapping
     public ResponseEntity<?> create(@RequestBody ScheduledTask task) {
         try {
+            String user = UserContext.require();
             task.setId(null);
+            task.setCreatedBy(user);
+            task.setUpdatedBy(user);
+            // 推送目标固定为创建人，避免任务结果写入他人的会话
+            task.setNotifyUserId(user);
             scheduler.validate(task, null);
             long id = repository.insert(task);
             ScheduledTask saved = repository.findById(id).orElse(task);
@@ -105,9 +112,12 @@ public class ScheduledTaskController {
     @PutMapping("/{id}")
     public ResponseEntity<?> update(@PathVariable("id") long id, @RequestBody ScheduledTask task) {
         try {
-            ScheduledTask existing = repository.findById(id)
-                    .orElseThrow(() -> new IllegalArgumentException("任务不存在：" + id));
+            String user = UserContext.require();
+            ScheduledTask existing = requireOwned(id, user);
             task.setId(id);
+            task.setCreatedBy(existing.getCreatedBy());
+            task.setUpdatedBy(user);
+            task.setNotifyUserId(user);
             if (task.getEnabled() == null) {
                 task.setEnabled(existing.getEnabled());
             }
@@ -131,7 +141,7 @@ public class ScheduledTaskController {
     @DeleteMapping("/{id}")
     public ResponseEntity<?> delete(@PathVariable("id") long id) {
         try {
-            repository.findById(id).orElseThrow(() -> new IllegalArgumentException("任务不存在：" + id));
+            requireOwned(id, UserContext.require());
             scheduler.cancel(id);
             repository.deleteLogs(id);
             repository.deleteById(id);
@@ -147,8 +157,7 @@ public class ScheduledTaskController {
     @PostMapping("/{id}/enable")
     public ResponseEntity<?> enable(@PathVariable("id") long id) {
         try {
-            ScheduledTask task = repository.findById(id)
-                    .orElseThrow(() -> new IllegalArgumentException("任务不存在：" + id));
+            ScheduledTask task = requireOwned(id, UserContext.require());
             repository.setEnabled(id, true);
             task.setEnabled(true);
             scheduler.register(task);
@@ -164,8 +173,7 @@ public class ScheduledTaskController {
     @PostMapping("/{id}/disable")
     public ResponseEntity<?> disable(@PathVariable("id") long id) {
         try {
-            ScheduledTask task = repository.findById(id)
-                    .orElseThrow(() -> new IllegalArgumentException("任务不存在：" + id));
+            ScheduledTask task = requireOwned(id, UserContext.require());
             scheduler.cancel(id);
             repository.setEnabled(id, false);
             return ResponseEntity.ok(repository.findById(id).orElse(task));
@@ -180,7 +188,7 @@ public class ScheduledTaskController {
     @PostMapping("/{id}/run")
     public ResponseEntity<?> run(@PathVariable("id") long id) {
         try {
-            repository.findById(id).orElseThrow(() -> new IllegalArgumentException("任务不存在：" + id));
+            requireOwned(id, UserContext.require());
             scheduler.runNow(id);
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(Map.of("id", id, "accepted", true));
         } catch (IllegalArgumentException | IllegalStateException e) {
@@ -197,7 +205,7 @@ public class ScheduledTaskController {
                                   @RequestParam(name = "start", required = false) String start,
                                   @RequestParam(name = "end", required = false) String end) {
         try {
-            repository.findById(id).orElseThrow(() -> new IllegalArgumentException("任务不存在：" + id));
+            requireOwned(id, UserContext.require());
             LocalDateTime startAt = parseTime(start, "开始");
             LocalDateTime endAt = parseTime(end, "结束");
             if (startAt != null && endAt != null && startAt.isAfter(endAt)) {
@@ -209,6 +217,18 @@ public class ScheduledTaskController {
         } catch (IllegalArgumentException | IllegalStateException e) {
             return ResponseEntity.badRequest().body(Map.of("error", errorMessage(e)));
         }
+    }
+
+    /**
+     * 读取任务并校验创建人；非本人任务按不存在处理，避免泄露他人数据。
+     */
+    private ScheduledTask requireOwned(long id, String user) {
+        ScheduledTask task = repository.findById(id)
+                .orElseThrow(() -> new IllegalArgumentException("任务不存在：" + id));
+        if (!user.equals(task.getCreatedBy())) {
+            throw new IllegalArgumentException("任务不存在：" + id);
+        }
+        return task;
     }
 
     private LocalDateTime parseTime(String value, String label) {

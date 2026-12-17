@@ -5,6 +5,7 @@ import cn.czn.agentscope.example.hitlchat.dto.ChatEvent;
 import cn.czn.agentscope.example.hitlchat.dto.ChatRequest;
 import cn.czn.agentscope.example.hitlchat.dto.ToolDangerousRequest;
 import cn.czn.agentscope.example.hitlchat.service.AgentService;
+import cn.czn.agentscope.example.hitlchat.service.UserContext;
 import io.agentscope.core.event.TextBlockDeltaEvent;
 import lombok.AllArgsConstructor;
 import org.springframework.http.MediaType;
@@ -221,7 +222,8 @@ public class ChatController {
         return Map.of("userId",userId,"sessionId", sessionId, "interrupted", interrupted);
     }
     private String resolveUserId(String userId) {
-        return StringUtils.hasText(userId) ? userId : DEFAULT_USER_ID;
+        // 身份以服务端 token 为准，忽略前端传入值，避免伪造他人会话
+        return UserContext.require();
     }
     private String resolveSessionId(String sessionId) {
         return StringUtils.hasText(sessionId) ? sessionId : DEFAULT_SESSION_ID;

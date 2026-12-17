@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS mcp_server (
     last_run_at   DATETIME        NULL COMMENT '最近一次工具执行时间',
     last_status   VARCHAR(16)     NULL COMMENT '最近执行状态：SUCCESS/ERROR/DENIED/INTERRUPTED',
     last_message  VARCHAR(500)    NULL COMMENT '最近执行结果摘要',
+    created_by    VARCHAR(128)    NOT NULL DEFAULT '' COMMENT '创建人',
+    updated_by    VARCHAR(128)    NOT NULL DEFAULT '' COMMENT '修改人',
     created_at    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -82,6 +84,8 @@ CREATE TABLE IF NOT EXISTS local_api_tool (
     last_run_at DATETIME        NULL COMMENT '最近一次工具执行时间',
     last_status VARCHAR(16)     NULL COMMENT '最近执行状态：SUCCESS/ERROR/DENIED/INTERRUPTED',
     last_message VARCHAR(500)   NULL COMMENT '最近执行结果摘要',
+    created_by  VARCHAR(128)    NOT NULL DEFAULT '' COMMENT '创建人',
+    updated_by  VARCHAR(128)    NOT NULL DEFAULT '' COMMENT '修改人',
     created_at  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
@@ -97,16 +101,19 @@ CREATE TABLE IF NOT EXISTS local_api_tool (
 
 -- ============================================================
 -- 5. 认证配置表
--- 按类别（一线通 / 其它）多行维护 token，category 唯一；token 由前端手工填写。
+-- 按（创建人, 类别）多行维护 token；不同用户可各自维护自己的 token。
+-- 当前用户取「一线通」类别中最新且未过期 token 的 user_name。
 -- 应用启动时会尝试自动建表与迁移，此处的语句用于手动初始化或排查。
 -- ============================================================
 CREATE TABLE IF NOT EXISTS auth_config (
     id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
     category   VARCHAR(32)     NOT NULL COMMENT '类别：一线通 / 其它',
     token      TEXT            NULL COMMENT '鉴权 token（手工维护）',
+    created_by VARCHAR(128)    NOT NULL DEFAULT '' COMMENT '创建人',
+    updated_by VARCHAR(128)    NOT NULL DEFAULT '' COMMENT '修改人',
     updated_at DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
-    UNIQUE KEY uk_auth_config_category (category)
+    UNIQUE KEY uk_auth_config_creator_category (created_by, category)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COMMENT = '认证配置';
@@ -136,16 +143,18 @@ CREATE TABLE IF NOT EXISTS scheduled_task (
     last_status       VARCHAR(16)     NULL COMMENT '最近执行状态：RUNNING/SUCCESS/FAILED',
     last_message      VARCHAR(500)    NULL COMMENT '最近执行结果说明',
     next_run_at       DATETIME        NULL COMMENT '下次预计执行时间',
+    created_by        VARCHAR(128)    NOT NULL DEFAULT '' COMMENT '创建人',
+    updated_by        VARCHAR(128)    NOT NULL DEFAULT '' COMMENT '修改人',
     created_at        DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     updated_at        DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
-    UNIQUE KEY uk_scheduled_task_name (name)
+    UNIQUE KEY uk_scheduled_task_creator_name (created_by, name)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4
   COMMENT = '动态定时任务';
 -- 说明：已有 scheduled_task 表时，应用启动会自动补充 target_type / purpose /
--- notify_user_id / notify_session_id / retry_enabled / retry_interval_minutes /
--- retry_max_times 等新列，无需手工执行 ALTER。
+-- notify_user_id / notify_session_id / retry_* / created_by / updated_by 等列，
+-- 并把任务名唯一键从 name 改为 (created_by, name)，无需手工执行 ALTER。
 
 -- ============================================================
 -- 7. 定时任务执行日志表
@@ -159,6 +168,8 @@ CREATE TABLE IF NOT EXISTS scheduled_task_run_log (
     message     LONGTEXT        NULL COMMENT '执行结果说明（完整输出，含失败堆栈信息）',
     retry_attempt   INT         NOT NULL DEFAULT 0 COMMENT '重试序号，0 为正常执行',
     retry_max_times INT         NOT NULL DEFAULT 0 COMMENT '最多重试次数',
+    created_by      VARCHAR(128) NOT NULL DEFAULT '' COMMENT '创建人',
+    updated_by      VARCHAR(128) NOT NULL DEFAULT '' COMMENT '修改人',
     PRIMARY KEY (id),
     KEY idx_scheduled_task_run_log_task (task_id, started_at)
 ) ENGINE = InnoDB

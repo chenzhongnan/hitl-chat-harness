@@ -2,6 +2,7 @@ package cn.czn.agentscope.example.hitlchat.controller;
 
 import cn.czn.agentscope.example.hitlchat.dto.ScheduledNotification;
 import cn.czn.agentscope.example.hitlchat.service.NotificationHub;
+import cn.czn.agentscope.example.hitlchat.service.UserContext;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
@@ -30,9 +31,10 @@ public class NotificationController {
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<ServerSentEvent<ScheduledNotification>> stream(
             @RequestParam(name = "userId", required = false) String userId) {
+        // 以服务端 token 解析出的用户为准，只推送本人的任务结果
+        String currentUser = UserContext.require();
         Flux<ServerSentEvent<ScheduledNotification>> events = notificationHub.stream()
-                .filter(notification -> StringUtils.hasText(userId)
-                        && userId.equals(notification.notifyUserId()))
+                .filter(notification -> currentUser.equals(notification.notifyUserId()))
                 .map(notification -> ServerSentEvent.<ScheduledNotification>builder()
                         .id(String.valueOf(notification.taskId()))
                         .event("scheduled-task")

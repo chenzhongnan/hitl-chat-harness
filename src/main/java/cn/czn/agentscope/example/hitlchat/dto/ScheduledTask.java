@@ -143,6 +143,16 @@ public class ScheduledTask {
      */
     private LocalDateTime nextRunAt;
 
+    /**
+     * 创建人
+     */
+    private String createdBy;
+
+    /**
+     * 修改人
+     */
+    private String updatedBy;
+
     private LocalDateTime createdAt;
 
     private LocalDateTime updatedAt;

@@ -36,7 +36,7 @@ public class McpServerRepository {
 
     private static final String COLUMNS =
             "id, name, transport, command, args, env, url, category, query_params, enable_tools, enabled, retry_count,"
-                    + " created_at, last_run_at, last_status, last_message";
+                    + " created_by, updated_by, created_at, last_run_at, last_status, last_message";
 
     private static final int DEFAULT_RETRY_COUNT = 3;
 
@@ -59,6 +59,10 @@ public class McpServerRepository {
                 + " COMMENT '最近一次调用状态'");
         addColumnIfMissing("last_message", "ALTER TABLE mcp_server ADD COLUMN last_message VARCHAR(500) NULL"
                 + " COMMENT '最近一次调用结果摘要'");
+        addColumnIfMissing("created_by", "ALTER TABLE mcp_server ADD COLUMN created_by VARCHAR(128) NOT NULL"
+                + " DEFAULT '' COMMENT '创建人' AFTER retry_count");
+        addColumnIfMissing("updated_by", "ALTER TABLE mcp_server ADD COLUMN updated_by VARCHAR(128) NOT NULL"
+                + " DEFAULT '' COMMENT '修改人' AFTER created_by");
     }
 
     private void addColumnIfMissing(String column, String ddl) {
@@ -74,6 +78,14 @@ public class McpServerRepository {
 
     public List<McpServer> findAll() {
         return jdbcTemplate.query("SELECT " + COLUMNS + " FROM mcp_server ORDER BY id", this::mapRow);
+    }
+
+    /**
+     * 指定创建人可见的 MCP 配置。
+     */
+    public List<McpServer> findAllByCreator(String creator) {
+        return jdbcTemplate.query("SELECT " + COLUMNS + " FROM mcp_server WHERE created_by = ? ORDER BY id",
+                this::mapRow, creator);
     }
 
     public Optional<McpServer> findById(long id) {
@@ -96,7 +108,8 @@ public class McpServerRepository {
         jdbcTemplate.update(connection -> {
             PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO mcp_server (name, transport, command, args, env, url, category, query_params,"
-                            + " enable_tools, enabled, retry_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            + " enable_tools, enabled, retry_count, created_by, updated_by)"
+                            + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             statement.setString(1, server.getName());
             statement.setString(2, server.getTransport());
@@ -109,6 +122,8 @@ public class McpServerRepository {
             statement.setString(9, toJson(server.getEnableTools()));
             statement.setBoolean(10, !Boolean.FALSE.equals(server.getEnabled()));
             statement.setInt(11, retryCount(server));
+            statement.setString(12, server.getCreatedBy());
+            statement.setString(13, server.getUpdatedBy());
             return statement;
         }, keyHolder);
         Number key = keyHolder.getKey();
@@ -134,7 +149,8 @@ public class McpServerRepository {
     public int update(McpServer server) {
         return jdbcTemplate.update(
                 "UPDATE mcp_server SET name = ?, transport = ?, command = ?, args = ?, env = ?, url = ?,"
-                        + " category = ?, query_params = ?, enable_tools = ?, enabled = ?, retry_count = ? WHERE id = ?",
+                        + " category = ?, query_params = ?, enable_tools = ?, enabled = ?, retry_count = ?,"
+                        + " updated_by = ? WHERE id = ?",
                 statement -> {
                     statement.setString(1, server.getName());
                     statement.setString(2, server.getTransport());
@@ -147,7 +163,8 @@ public class McpServerRepository {
                     statement.setString(9, toJson(server.getEnableTools()));
                     statement.setBoolean(10, !Boolean.FALSE.equals(server.getEnabled()));
                     statement.setInt(11, retryCount(server));
-                    statement.setLong(12, server.getId());
+                    statement.setString(12, server.getUpdatedBy());
+                    statement.setLong(13, server.getId());
                 });
     }
 
@@ -165,6 +182,8 @@ public class McpServerRepository {
         server.setEnableTools(toStringList(resultSet.getString("enable_tools")));
         server.setEnabled(resultSet.getBoolean("enabled"));
         server.setRetryCount(resultSet.getInt("retry_count"));
+        server.setCreatedBy(resultSet.getString("created_by"));
+        server.setUpdatedBy(resultSet.getString("updated_by"));
         server.setCreatedAt(toLocalDateTime(resultSet.getTimestamp("created_at")));
         server.setLastRunAt(toLocalDateTime(resultSet.getTimestamp("last_run_at")));
         server.setLastStatus(resultSet.getString("last_status"));

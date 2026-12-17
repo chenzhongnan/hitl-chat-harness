@@ -49,6 +49,16 @@ public class LocalApiToolConfig {
     private Boolean enabled = true;
 
     /**
+     * 创建人
+     */
+    private String createdBy;
+
+    /**
+     * 修改人
+     */
+    private String updatedBy;
+
+    /**
      * 创建时间，用于列表展示与时间段筛选
      */
     private LocalDateTime createdAt;

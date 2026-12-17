@@ -29,7 +29,7 @@ public class LocalApiToolRepository {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     private static final String COLUMNS = "id, name, description, method, url, category, params, enabled,"
-            + " created_at, last_run_at, last_status, last_message";
+            + " created_by, updated_by, created_at, last_run_at, last_status, last_message";
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -57,6 +57,10 @@ public class LocalApiToolRepository {
                 + " COMMENT '最近一次调用状态'");
         addColumnIfMissing("last_message", "ALTER TABLE local_api_tool ADD COLUMN last_message VARCHAR(500) NULL"
                 + " COMMENT '最近一次调用结果摘要'");
+        addColumnIfMissing("created_by", "ALTER TABLE local_api_tool ADD COLUMN created_by VARCHAR(128) NOT NULL"
+                + " DEFAULT '' COMMENT '创建人' AFTER enabled");
+        addColumnIfMissing("updated_by", "ALTER TABLE local_api_tool ADD COLUMN updated_by VARCHAR(128) NOT NULL"
+                + " DEFAULT '' COMMENT '修改人' AFTER created_by");
     }
 
     private void addColumnIfMissing(String column, String ddl) {
@@ -72,6 +76,14 @@ public class LocalApiToolRepository {
 
     public List<LocalApiToolConfig> findAll() {
         return jdbcTemplate.query("SELECT " + COLUMNS + " FROM local_api_tool ORDER BY id", this::mapRow);
+    }
+
+    /**
+     * 指定创建人可见的本地 API 工具。
+     */
+    public List<LocalApiToolConfig> findAllByCreator(String creator) {
+        return jdbcTemplate.query("SELECT " + COLUMNS + " FROM local_api_tool WHERE created_by = ? ORDER BY id",
+                this::mapRow, creator);
     }
 
     public Optional<LocalApiToolConfig> findById(long id) {
@@ -90,8 +102,8 @@ public class LocalApiToolRepository {
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(connection -> {
             PreparedStatement statement = connection.prepareStatement(
-                    "INSERT INTO local_api_tool (name, description, method, url, category, params, enabled)"
-                            + " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO local_api_tool (name, description, method, url, category, params, enabled,"
+                            + " created_by, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             statement.setString(1, config.getName());
             statement.setString(2, config.getDescription());
@@ -100,6 +112,8 @@ public class LocalApiToolRepository {
             statement.setString(5, config.getCategory());
             statement.setString(6, toJson(config.getParams()));
             statement.setBoolean(7, !Boolean.FALSE.equals(config.getEnabled()));
+            statement.setString(8, config.getCreatedBy());
+            statement.setString(9, config.getUpdatedBy());
             return statement;
         }, keyHolder);
         Number key = keyHolder.getKey();
@@ -109,7 +123,7 @@ public class LocalApiToolRepository {
     public int update(LocalApiToolConfig config) {
         return jdbcTemplate.update(
                 "UPDATE local_api_tool SET name = ?, description = ?, method = ?, url = ?, category = ?,"
-                        + " params = ?, enabled = ? WHERE id = ?",
+                        + " params = ?, enabled = ?, updated_by = ? WHERE id = ?",
                 statement -> {
                     statement.setString(1, config.getName());
                     statement.setString(2, config.getDescription());
@@ -118,7 +132,8 @@ public class LocalApiToolRepository {
                     statement.setString(5, config.getCategory());
                     statement.setString(6, toJson(config.getParams()));
                     statement.setBoolean(7, !Boolean.FALSE.equals(config.getEnabled()));
-                    statement.setLong(8, config.getId());
+                    statement.setString(8, config.getUpdatedBy());
+                    statement.setLong(9, config.getId());
                 });
     }
 
@@ -145,6 +160,8 @@ public class LocalApiToolRepository {
         config.setCategory(resultSet.getString("category"));
         config.setParams(toParamList(resultSet.getString("params")));
         config.setEnabled(resultSet.getBoolean("enabled"));
+        config.setCreatedBy(resultSet.getString("created_by"));
+        config.setUpdatedBy(resultSet.getString("updated_by"));
         java.sql.Timestamp createdAt = resultSet.getTimestamp("created_at");
         config.setCreatedAt(createdAt == null ? null : createdAt.toLocalDateTime());
         java.sql.Timestamp lastRunAt = resultSet.getTimestamp("last_run_at");

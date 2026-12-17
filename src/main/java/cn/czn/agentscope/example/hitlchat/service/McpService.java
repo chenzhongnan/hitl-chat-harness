@@ -24,10 +24,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 /**
@@ -108,6 +110,11 @@ public class McpService implements ApplicationRunner {
      */
     private static final long RECONNECT_BACKOFF_START_MS = 60_000L;
     private static final long RECONNECT_BACKOFF_MAX_MS = 600_000L;
+
+    /**
+     * Token 变更后等待 MCP 重连完成的最长时间（秒），超时由后台继续重连
+     */
+    private static final long REFRESH_WAIT_SECONDS = 20L;
 
     private final McpServerRepository mcpServerRepository;
 
@@ -193,8 +200,8 @@ public class McpService implements ApplicationRunner {
     /**
      * MCP 列表，数据来自 MySQL，并附带各 MCP 当前已注册的工具名。
      */
-    public List<McpServer> list() {
-        List<McpServer> servers = mcpServerRepository.findAll();
+    public List<McpServer> list(String creator) {
+        List<McpServer> servers = mcpServerRepository.findAllByCreator(creator);
         Map<String, List<String>> toolsByClient = new HashMap<>();
         for (String toolName : toolkit.getToolNames()) {
             if (toolkit.getTool(toolName) instanceof McpTool mcpTool) {
@@ -208,8 +215,9 @@ public class McpService implements ApplicationRunner {
     }
 
     /**
-     * Token 变更后，异步重连使用这些认证类别的 MCP，使新的 Authorization 尽快生效。
-     * 多个类别会去重并串行处理。
+     * Token 变更后，重连使用这些认证类别的 MCP，使新的 Authorization 生效。
+     * 多个类别会去重并串行处理；调用方等待重连完成（最多 {@value #REFRESH_WAIT_SECONDS} 秒），
+     * 保证 Token 保存/删除接口返回时，工具列表与 MCP 状态已按新 Token 刷新。
      */
     public void refreshByCategory(String... categories) {
         Set<String> targets = new LinkedHashSet<>();
@@ -221,11 +229,19 @@ public class McpService implements ApplicationRunner {
         if (targets.isEmpty()) {
             return;
         }
-        refreshExecutor.submit(() -> {
-            for (String category : targets) {
-                refreshCategoryNow(category);
-            }
-        });
+        try {
+            refreshExecutor.submit(() -> {
+                for (String category : targets) {
+                    refreshCategoryNow(category);
+                }
+            }).get(REFRESH_WAIT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            log.warn("等待 MCP 重连超时（{} 秒），重连仍在后台继续：{}", REFRESH_WAIT_SECONDS, targets);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException e) {
+            log.warn("等待 MCP 重连时出错：{}", errorMessage(e.getCause()));
+        }
     }
 
     private void refreshCategoryNow(String category) {
@@ -256,9 +272,11 @@ public class McpService implements ApplicationRunner {
      * 新增 MCP：先写入数据库，再初始化客户端并注册工具。
      * 注册失败时删除刚写入的记录，保证数据库与运行时一致。
      */
-    public synchronized McpServer add(McpServer server) {
+    public synchronized McpServer add(McpServer server, String creator) {
         normalize(server);
         validate(server);
+        server.setCreatedBy(creator);
+        server.setUpdatedBy(creator);
         if (mcpServerRepository.findByName(server.getName()).isPresent()) {
             throw new IllegalArgumentException("MCP 名称已存在：" + server.getName());
         }
@@ -284,12 +302,17 @@ public class McpService implements ApplicationRunner {
      * 更新 MCP 配置：先按新配置重建运行时客户端，成功后再写回数据库；
      * 任一步失败都会尽力恢复旧配置，避免数据库与运行时不一致。
      */
-    public synchronized McpServer update(long id, McpServer server) {
+    public synchronized McpServer update(long id, McpServer server, String creator) {
         McpServer existing = mcpServerRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("MCP 不存在：" + id));
+        if (!creator.equals(existing.getCreatedBy())) {
+            throw new IllegalArgumentException("MCP 不存在：" + id);
+        }
         normalize(server);
         validate(server);
         server.setId(id);
+        server.setCreatedBy(existing.getCreatedBy());
+        server.setUpdatedBy(creator);
         mcpServerRepository.findByName(server.getName())
                 .filter(other -> !other.getId().equals(id))
                 .ifPresent(other -> {
@@ -348,9 +371,12 @@ public class McpService implements ApplicationRunner {
     /**
      * 删除 MCP：移除对应工具并关闭客户端，再删除数据库记录。
      */
-    public synchronized void delete(long id) {
+    public synchronized void delete(long id, String creator) {
         McpServer server = mcpServerRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("MCP 不存在：" + id));
+        if (!creator.equals(server.getCreatedBy())) {
+            throw new IllegalArgumentException("MCP 不存在：" + id);
+        }
         unregister(server);
         managedServers.remove(clientName(server));
         connStates.remove(clientName(server));

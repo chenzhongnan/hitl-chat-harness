@@ -1,5 +1,24 @@
 const $ = id => document.getElementById(id);
 
+/**
+ * 统一识别 401：token 未配置、过期或无效时，在页头提示更新 Token。
+ * 数据接口被拦截后返回 401，页面各模块按空数据展示。
+ */
+const nativeFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+    const response = await nativeFetch(...args);
+    if (response.status === 401) {
+        const tip = $('auth-warning');
+        const open = $('auth-open');
+        if (tip) {
+            tip.hidden = false;
+            tip.textContent = '认证失败：Token 未配置或已过期，请更新';
+        }
+        if (open) open.classList.add('auth-invalid');
+    }
+    return response;
+};
+
 let sessionId = crypto.randomUUID();
 const DEFAULT_USER_ID = 'default';
 let userId = DEFAULT_USER_ID;
@@ -588,6 +607,11 @@ async function loadTools() {
         renderToolGroups();
     } catch (error) {
         console.error('getTools 加载失败', error);
+        toolCache = { tools: [], sources: new Map() };
+        $('tool-total').textContent = '—';
+        $('tool-danger-count').textContent = '0';
+        $('tool-source-count').textContent = '—';
+        $('tool-batch-info').textContent = '—';
         $('tool-list').replaceChildren(toolPlaceholder(`工具加载失败：${error.message}`));
     }
 }
@@ -1636,6 +1660,11 @@ async function loadTasks() {
         renderTaskList();
     } catch (error) {
         console.error('定时任务列表加载失败', error);
+        taskCache = [];
+        for (const id of ['task-side-total', 'task-side-daily', 'task-side-weekly', 'task-side-monthly',
+            'task-count-total', 'task-count-daily', 'task-count-weekly', 'task-count-monthly']) {
+            $(id).textContent = '—';
+        }
         list.replaceChildren(toolItem(`定时任务加载失败：${error.message}`, true));
     }
 }
@@ -2316,6 +2345,33 @@ async function openAuthDialog() {
     await refreshAuthList();
 }
 
+/**
+ * Token 变更后当前用户可能改变，首页各栏与依赖用户的运行时数据都需要重新拉取。
+ */
+async function refreshHomeData() {
+    const previousUserId = userId;
+    await resolveUserId();
+    // 用户切换后旧会话属于他人，直接切到新会话，避免界面残留他人数据
+    if (userId !== previousUserId) startNewChat();
+    // SSE 建连时按用户过滤，必须按新用户重建
+    connectNotifications();
+    await Promise.all([
+        refreshAuthWarning(),
+        loadMcps(),
+        loadApiTools(),
+        loadTasks(),
+        loadTools(),
+        loadTaskTargets(true),
+        refreshSessions()
+    ]);
+    // MCP 重连可能晚于保存接口返回，稍后再拉一次，确保工具、来源与可调度目标一致
+    setTimeout(() => {
+        loadMcps();
+        loadTools();
+        loadTaskTargets(true);
+    }, 1500);
+}
+
 async function submitAuth(event) {
     event.preventDefault();
     const message = $('auth-message');
@@ -2341,13 +2397,14 @@ async function submitAuth(event) {
             const body = await response.json().catch(() => ({}));
             throw new Error(body.message || `HTTP ${response.status}`);
         }
+        const saved = await response.json().catch(() => ({}));
         showAuthList();
         await refreshAuthList(true);
-        showAuthMessage($('auth-list-message'), '保存成功', false);
-        await refreshAuthWarning();
-        const previousUserId = userId;
-        await resolveUserId();
-        if (userId !== previousUserId) await refreshSessions();
+        showAuthMessage($('auth-list-message'),
+            saved.tokenStatus === 'VALID' ? '保存成功'
+                : '保存成功，但该 Token 已过期，数据接口将无法访问，请更新为有效 Token',
+            saved.tokenStatus !== 'VALID');
+        await refreshHomeData();
     } catch (error) {
         showAuthMessage(message, `保存失败：${error.message}`, true);
     } finally {
@@ -2368,10 +2425,7 @@ async function deleteAuth(item) {
         }
         await refreshAuthList(true);
         showAuthMessage($('auth-list-message'), '删除成功', false);
-        await refreshAuthWarning();
-        const previousUserId = userId;
-        await resolveUserId();
-        if (userId !== previousUserId) await refreshSessions();
+        await refreshHomeData();
     } catch (error) {
         showAuthMessage($('auth-list-message'), `删除失败：${error.message}`, true);
     }
@@ -3269,13 +3323,63 @@ function toolCard(event, anchor) {
     return card;
 }
 
+// 工具失败文本前缀，与服务端 AgentService.FAILURE_PREFIXES 保持一致
+const TOOL_FAILURE_PREFIXES = [
+    '查询失败：',
+    '定位参数缺失：',
+    '本地 API 调用失败：',
+    '本地 API 返回 HTTP ',
+    '本地系统接口调用失败：',
+    '参数错误：',
+    '参数 keyword 不能为空'
+];
+
+/**
+ * 工具可能把失败包装成正常文本返回（如车辆宽表统一以“查询失败：”开头），
+ * 此时框架状态仍是 SUCCESS，需要按结果文本识别为失败。
+ */
+function toolResultFailed(event) {
+    if (event.toolState === 'ERROR' || event.toolState === 'DENIED') return true;
+    const text = toolResultText(event.toolResult);
+    if (!text) return false;
+    if (TOOL_FAILURE_PREFIXES.some(prefix => text.startsWith(prefix))
+        || text.includes('Token 未配置或已过期')) {
+        return true;
+    }
+    if (text.startsWith('{')) {
+        try {
+            const node = JSON.parse(text);
+            if (node && typeof node.code === 'number' && node.code !== 0 && node.code !== 200) return true;
+            if (node && node.success === false) return true;
+        } catch (error) {
+            // 非 JSON 结果，按普通文本处理
+        }
+    }
+    return false;
+}
+
+function toolResultText(value) {
+    if (typeof value !== 'string') return value == null ? '' : String(value);
+    const text = value.trim();
+    // 结果可能是被 JSON 序列化的字符串（首尾带引号），先还原为原始文本
+    if (text.startsWith('"')) {
+        try {
+            const parsed = JSON.parse(text);
+            if (typeof parsed === 'string') return parsed.trim();
+        } catch (error) {
+            // 保留原文
+        }
+    }
+    return text;
+}
+
 function fillToolResult(card, event) {
-    card.querySelector('.tool-result').textContent = `结果\n${event.toolResult ?? ''}`;
-    const failed = event.toolState === 'ERROR' || event.toolState === 'DENIED';
+    card.querySelector('.tool-result').textContent = `结果\n${toolResultText(event.toolResult)}`;
+    const failed = toolResultFailed(event);
     card.classList.toggle('failed', failed);
     const state = card.querySelector('.tool-state');
     if (!state) return;
-    state.textContent = toolStateText(event);
+    state.textContent = failed && event.toolState !== 'DENIED' ? '失败' : toolStateText(event);
     state.classList.toggle('error', failed);
 }
 

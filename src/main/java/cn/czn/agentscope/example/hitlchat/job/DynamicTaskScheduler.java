@@ -207,7 +207,7 @@ public class DynamicTaskScheduler implements ApplicationRunner {
         }
         task.setRetryMaxTimes(retryMaxTimes);
 
-        repository.findByName(name).ifPresent(existing -> {
+        repository.findByNameAndCreator(name, task.getCreatedBy()).ifPresent(existing -> {
             if (ignoreId == null || !existing.getId().equals(ignoreId)) {
                 throw new IllegalArgumentException("任务名称已存在：" + name);
             }
@@ -351,7 +351,8 @@ public class DynamicTaskScheduler implements ApplicationRunner {
                 return;
             }
             logId = repository.insertLog(taskId, startedAt, Math.max(0, retryAttempt),
-                    task.getRetryMaxTimes() == null ? 0 : Math.max(0, task.getRetryMaxTimes()));
+                    task.getRetryMaxTimes() == null ? 0 : Math.max(0, task.getRetryMaxTimes()),
+                    task.getCreatedBy());
             repository.markRunning(taskId, startedAt);
 
             ExecutionResult execution = executeTarget(task);

@@ -2,6 +2,7 @@ package cn.czn.agentscope.example.hitlchat.controller;
 
 import cn.czn.agentscope.example.hitlchat.dto.McpServer;
 import cn.czn.agentscope.example.hitlchat.service.McpService;
+import cn.czn.agentscope.example.hitlchat.service.UserContext;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -31,7 +32,7 @@ public class McpController {
      */
     @GetMapping
     public ResponseEntity<List<McpServer>> list() {
-        return ResponseEntity.ok(mcpService.list());
+        return ResponseEntity.ok(mcpService.list(UserContext.require()));
     }
 
     /**
@@ -40,7 +41,7 @@ public class McpController {
     @PostMapping
     public ResponseEntity<?> add(@RequestBody McpServer server) {
         try {
-            return ResponseEntity.ok(mcpService.add(server));
+            return ResponseEntity.ok(mcpService.add(server, UserContext.require()));
         } catch (IllegalArgumentException | IllegalStateException e) {
             return ResponseEntity.badRequest().body(Map.of("error", errorMessage(e)));
         }
@@ -52,7 +53,7 @@ public class McpController {
     @PutMapping("/{id}")
     public ResponseEntity<?> update(@PathVariable("id") long id, @RequestBody McpServer server) {
         try {
-            return ResponseEntity.ok(mcpService.update(id, server));
+            return ResponseEntity.ok(mcpService.update(id, server, UserContext.require()));
         } catch (IllegalArgumentException | IllegalStateException e) {
             return ResponseEntity.badRequest().body(Map.of("error", errorMessage(e)));
         }
@@ -64,7 +65,7 @@ public class McpController {
     @DeleteMapping("/{id}")
     public ResponseEntity<?> delete(@PathVariable("id") long id) {
         try {
-            mcpService.delete(id);
+            mcpService.delete(id, UserContext.require());
             return ResponseEntity.ok(Map.of("id", id, "deleted", true));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", errorMessage(e)));

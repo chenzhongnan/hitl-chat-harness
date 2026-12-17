@@ -4,6 +4,8 @@ import cn.czn.agentscope.example.hitlchat.repository.AuthConfigRepository;
 import cn.czn.agentscope.example.hitlchat.repository.AuthConfigRepository.AuthConfig;
 import cn.czn.agentscope.example.hitlchat.service.AuthTokenService;
 import cn.czn.agentscope.example.hitlchat.service.McpService;
+import cn.czn.agentscope.example.hitlchat.service.OwnershipMigration;
+import cn.czn.agentscope.example.hitlchat.service.UserContext;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
 import org.springframework.util.StringUtils;
@@ -34,16 +36,26 @@ public class AuthConfigController {
 
     private final McpService mcpService;
 
+    private final OwnershipMigration ownershipMigration;
+
     /**
-     * 不传类别时返回全部类别的配置；传类别时只返回该类别的配置。
+     * 不传类别时返回当前用户可见的全部配置；传类别时只返回该类别的配置。
+     * token 过期导致无法识别用户时返回全部记录，保证还能在弹窗中更新 token。
      */
     @GetMapping
     public Object get(@RequestParam(required = false) String category) {
+        String user = UserContext.get();
         if (StringUtils.hasText(category)) {
-            return toView(repository.findByCategory(AuthTokenService.normalizeCategory(category)).orElse(null));
+            String actualCategory = AuthTokenService.normalizeCategory(category);
+            return repository.findAllByCategory(actualCategory).stream()
+                    .filter(config -> user == null || user.equals(config.createdBy()))
+                    .findFirst()
+                    .map(this::toView)
+                    .orElse(toView(null));
         }
         List<Map<String, Object>> views = new ArrayList<>();
-        for (AuthConfig config : repository.findAll()) {
+        List<AuthConfig> configs = user == null ? repository.findAll() : repository.findAllByCreator(user);
+        for (AuthConfig config : configs) {
             views.add(toView(config));
         }
         return views;
@@ -52,9 +64,18 @@ public class AuthConfigController {
     @PutMapping
     public ResponseEntity<?> save(@RequestBody AuthConfigRequest request) {
         try {
+            String user = UserContext.get();
+            if (request.id() != null && user != null) {
+                AuthConfig existing = repository.findById(request.id()).orElse(null);
+                if (existing == null || !user.equals(existing.createdBy())) {
+                    return ResponseEntity.badRequest().body(Map.of("message", "Token 记录不存在，请刷新列表后重试"));
+                }
+            }
             String previousCategory = request.id() == null ? null
                     : repository.findById(request.id()).map(AuthConfig::category).orElse(null);
             AuthConfig config = authTokenService.saveToken(request.id(), request.category(), request.token());
+            // 首次配置有效 token 后，把历史数据归属到该用户
+            ownershipMigration.backfill();
             // 异步重连使用该 Token 的 MCP；编辑时若改了类别，新旧类别都刷新
             mcpService.refreshByCategory(previousCategory, config.category());
             return ResponseEntity.ok(toView(config));
@@ -96,7 +117,12 @@ public class AuthConfigController {
     public ResponseEntity<?> delete(@RequestParam String category) {
         try {
             String actualCategory = AuthTokenService.normalizeCategory(category);
-            repository.deleteByCategory(actualCategory);
+            String user = UserContext.get();
+            if (user == null) {
+                repository.deleteByCategoryAll(actualCategory);
+            } else {
+                repository.deleteByCategory(actualCategory, user);
+            }
             mcpService.refreshByCategory(actualCategory);
             return ResponseEntity.ok(Map.of("category", actualCategory));
         } catch (IllegalArgumentException e) {
