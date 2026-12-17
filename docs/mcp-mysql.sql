@@ -128,6 +128,9 @@ CREATE TABLE IF NOT EXISTS scheduled_task (
     params            TEXT            NULL COMMENT '执行参数 JSON；工具任务留空时由 Agent 按用途说明执行',
     notify_user_id    VARCHAR(100)    NULL COMMENT '结果推送用户',
     notify_session_id VARCHAR(200)    NULL COMMENT '结果推送会话，为空时不推送',
+    retry_enabled     TINYINT(1)      NOT NULL DEFAULT 0 COMMENT '失败是否自动重试：1 是，0 否',
+    retry_interval_minutes INT        NOT NULL DEFAULT 5 COMMENT '失败重试间隔（分钟）',
+    retry_max_times   INT             NOT NULL DEFAULT 3 COMMENT '最多重试次数（不含首次执行）',
     enabled           TINYINT(1)      NOT NULL DEFAULT 1 COMMENT '是否启用：1 启用，0 停用',
     last_run_at       DATETIME        NULL COMMENT '最近执行开始时间',
     last_status       VARCHAR(16)     NULL COMMENT '最近执行状态：RUNNING/SUCCESS/FAILED',
@@ -141,7 +144,8 @@ CREATE TABLE IF NOT EXISTS scheduled_task (
   DEFAULT CHARSET = utf8mb4
   COMMENT = '动态定时任务';
 -- 说明：已有 scheduled_task 表时，应用启动会自动补充 target_type / purpose /
--- notify_user_id / notify_session_id 四个新列，无需手工执行 ALTER。
+-- notify_user_id / notify_session_id / retry_enabled / retry_interval_minutes /
+-- retry_max_times 等新列，无需手工执行 ALTER。
 
 -- ============================================================
 -- 7. 定时任务执行日志表

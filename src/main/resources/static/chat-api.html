@@ -6,7 +6,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
     <title>AgentScope · ChatEvent 流式对话</title>
-    <link rel="stylesheet" href="/chat.css?v=68">
+    <link rel="stylesheet" href="/chat.css?v=69">
     <style>
         .cursor { display: inline-block; width: 6px; height: 13px; background: #246a5b; vertical-align: text-bottom; animation: blink 1s steps(2) infinite; }
         @keyframes blink { 50% { opacity: 0; } }
@@ -25,7 +25,7 @@
         <button class="mode-tab active" type="button" role="tab" aria-selected="true" data-mode="chat">Chat 模式</button>
         <button class="mode-tab" type="button" role="tab" aria-selected="false" data-mode="kb">知识库模式</button>
     </nav>
-    <div class="connection"><a href="#" id="auth-open">管理token</a>
+    <div class="connection"><a href="#" id="auth-open">管理token</a><span id="auth-warning" class="auth-warning" hidden></span>
         <a href="/index.html">← 返回会话页</a>
     </div>
 </header>
@@ -260,6 +260,7 @@
             <button type="button" id="auth-add" class="primary">新增 Token</button>
         </div>
         <p id="auth-list-message" class="auth-message" hidden></p>
+        <p id="auth-invalid-tip" class="auth-message error" hidden></p>
         <div id="auth-list" class="auth-list"></div>
         <div class="mcp-actions">
             <button type="button" id="auth-close">关闭</button>
@@ -360,6 +361,18 @@
             <input id="task-cron" maxlength="64" autocomplete="off" placeholder="0 0 8 * * *">
         </label>
         <p id="task-schedule-preview" class="task-hint"></p>
+        <div class="task-schedule-grid">
+            <label class="mcp-check">
+                <input id="task-retry-enabled" type="checkbox"> 失败后自动重试
+            </label>
+            <label>重试间隔（分钟）
+                <input id="task-retry-interval" type="number" min="1" max="1440" value="5">
+            </label>
+            <label>最多重试次数
+                <input id="task-retry-max" type="number" min="1" max="10" value="3">
+            </label>
+        </div>
+        <p class="task-hint">执行失败（如 Token 过期、接口异常）后按间隔自动重试，达到次数上限后停止。</p>
         <label id="task-notify-row">推送会话
             <select id="task-notify-session"></select>
         </label>
@@ -554,6 +567,6 @@
         </div>
     </div>
 </dialog>
-<script src="/chat-api.js?v=76" type="module"></script>
+<script src="/chat-api.js?v=77" type="module"></script>
 </body>
 </html>

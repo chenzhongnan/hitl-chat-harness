@@ -94,6 +94,11 @@ public class AgentService {
     private static final String SCHEDULER_USER_ID = "__scheduler__";
 
     /**
+     * 辅助工具：调用成功也不代表任务所需数据获取成功，统计成功工具时忽略
+     */
+    private static final Set<String> AUXILIARY_TOOLS = Set.of("get_current_time", "get_random_number");
+
+    /**
      * 定时任务的模型执行会话后缀：执行与展示分离，
      * 执行会话每轮重置，展示会话保留用户追问上下文。
      */
@@ -1063,9 +1068,11 @@ public class AgentService {
         String text = textOf(result.getOutput());
         ToolResultState state = result.getState();
         toolUsageRecorder.record(toolName, state, text);
+        // 宽表工具会把鉴权失败包装成正常文本返回，按内容一并识别
         if (state == ToolResultState.ERROR
                 || state == ToolResultState.DENIED
-                || state == ToolResultState.INTERRUPTED) {
+                || state == ToolResultState.INTERRUPTED
+                || reportsFailure(text)) {
             throw new IllegalStateException("工具 " + toolName + " 执行失败：" + text);
         }
         return text;
@@ -1102,17 +1109,143 @@ public class AgentService {
                     .userId(taskUserId)
                     .sessionId(taskSessionId)
                     .build();
-            Msg result = agent.call(Msg.builder().textContent(prompt.toString()).build(), context)
+            List<AgentEvent> events = agent.streamEvents(
+                            Msg.builder().textContent(prompt.toString()).build(), context)
+                    .collectList()
                     .block(Duration.ofMinutes(5));
+            if (events == null) {
+                throw new IllegalStateException("Agent 未返回结果");
+            }
+            Msg result = null;
+            Map<String, StringBuilder> toolResults = new HashMap<>();
+            Map<String, ToolOutcome> outcomes = new LinkedHashMap<>();
+            for (AgentEvent event : events) {
+                if (event instanceof ToolResultTextDeltaEvent delta) {
+                    toolResults.computeIfAbsent(delta.getToolCallId(), key -> new StringBuilder())
+                            .append(delta.getDelta());
+                } else if (event instanceof ToolResultEndEvent end) {
+                    StringBuilder buffer = toolResults.remove(end.getToolCallId());
+                    outcomes.put(end.getToolCallId(), new ToolOutcome(end.getToolCallName(),
+                            end.getState(), buffer == null ? "" : buffer.toString()));
+                } else if (event instanceof AgentResultEvent agentResult) {
+                    result = agentResult.getResult();
+                }
+            }
+            // 工具输出内容不一定随事件下发，改用 Agent 状态中的工具结果补齐输出与状态
+            AgentState state = agent.getAgentState();
+            if (state != null && state.getContext() != null) {
+                for (Msg message : state.getContext()) {
+                    if (message.getContent() == null) {
+                        continue;
+                    }
+                    for (ContentBlock block : message.getContent()) {
+                        if (!(block instanceof ToolResultBlock toolResult)
+                                || !outcomes.containsKey(toolResult.getId())) {
+                            continue;
+                        }
+                        ToolOutcome previous = outcomes.get(toolResult.getId());
+                        String content = textOf(toolResult.getOutput());
+                        outcomes.put(toolResult.getId(), new ToolOutcome(
+                                StringUtils.hasText(toolResult.getName())
+                                        ? toolResult.getName() : previous.name(),
+                                toolResult.getState() == null ? previous.state() : toolResult.getState(),
+                                StringUtils.hasText(content) ? content : previous.content()));
+                    }
+                }
+            }
+            int succeededTools = 0;
+            String toolFailure = null;
+            for (ToolOutcome outcome : outcomes.values()) {
+                // 业务工具（如车辆宽表）会把鉴权失败包装成正常文本返回，需同时按内容识别
+                boolean failed = outcome.state() == ToolResultState.ERROR
+                        || outcome.state() == ToolResultState.DENIED
+                        || outcome.state() == ToolResultState.INTERRUPTED
+                        || reportsFailure(outcome.content());
+                if (failed) {
+                    if (toolFailure == null) {
+                        toolFailure = "工具 " + outcome.name() + " 执行失败："
+                                + (outcome.content().isEmpty() ? "未返回错误详情" : outcome.content());
+                    }
+                } else if (!AUXILIARY_TOOLS.contains(outcome.name())) {
+                    succeededTools++;
+                }
+            }
             String text = textOf(result);
             if (!StringUtils.hasText(text)) {
                 throw new IllegalStateException("Agent 未返回结果");
+            }
+            // 所有工具调用都失败时，模型只会输出一段失败说明；按任务失败处理，交由调度器重试
+            if (succeededTools == 0 && toolFailure != null) {
+                throw new IllegalStateException(toolFailure + "（" + text + "）");
+            }
+            // 模型未成功调用任何工具却回报鉴权失败：说明它沿用了历史结论，同样按失败处理
+            if (succeededTools == 0 && reportsAuthFailure(text)) {
+                throw new IllegalStateException(text);
             }
             persistSession(taskUserId, taskSessionId);
             return text;
         } finally {
             runningAgent.remove(agentKey(taskUserId, taskSessionId));
         }
+    }
+
+    /**
+     * 识别被工具包装成正常文本的失败结果：车辆宽表统一以“查询失败：”开头，
+     * 鉴权失败也会原样出现在文本中。
+     */
+    private static boolean reportsFailure(String content) {
+        if (!StringUtils.hasText(content)) {
+            return false;
+        }
+        String text = content.trim();
+        // 工具结果可能是被 JSON 序列化的字符串（首尾带引号），先还原为原始文本
+        if (text.startsWith("\"")) {
+            try {
+                var node = OBJECT_MAPPER.readTree(text);
+                if (node != null && node.isTextual()) {
+                    text = node.asText().trim();
+                }
+            } catch (Exception ignored) {
+                // 保留原文继续按前缀判断
+            }
+        }
+        if (text.startsWith("查询失败：") || text.contains("Token 未配置或已过期")) {
+            return true;
+        }
+        // 部分接口以 HTTP 200 返回业务错误码，例如 {"code":401,"msg":"后端返回空响应"}
+        if (text.startsWith("{")) {
+            try {
+                var node = OBJECT_MAPPER.readTree(text);
+                var code = node.get("code");
+                if (code != null && code.isNumber()) {
+                    int value = code.asInt();
+                    if (value != 0 && value != 200) {
+                        return true;
+                    }
+                }
+                var success = node.get("success");
+                if (success != null && success.isBoolean() && !success.asBoolean()) {
+                    return true;
+                }
+            } catch (Exception ignored) {
+                // 无法解析为 JSON 时按正常结果处理
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 识别模型最终回复中的鉴权失败说明。
+     */
+    private static boolean reportsAuthFailure(String text) {
+        return text.contains("Token 未配置或已过期")
+                || (text.contains("鉴权") && text.contains("失败"));
+    }
+
+    /**
+     * 单次工具调用的结果：名称、状态与输出文本。
+     */
+    private record ToolOutcome(String name, ToolResultState state, String content) {
     }
 
     /**

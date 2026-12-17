@@ -22,6 +22,7 @@ import org.springframework.util.StringUtils;
 
 import java.time.DateTimeException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -69,6 +70,11 @@ public class DynamicTaskScheduler implements ApplicationRunner {
      * 执行中的任务主键，用于防止同一任务并发执行
      */
     private final Set<Long> running = ConcurrentHashMap.newKeySet();
+
+    /**
+     * 待执行的重试句柄：任务主键 -> 一次性重试调度
+     */
+    private final Map<Long, ScheduledFuture<?>> retryFutures = new ConcurrentHashMap<>();
 
     /**
      * 启动时加载所有任务：启用任务重新注册，停用任务清空过期的下次执行时间。
@@ -189,6 +195,18 @@ public class DynamicTaskScheduler implements ApplicationRunner {
         }
         task.setNotifySessionId(notifySessionId);
 
+        task.setRetryEnabled(Boolean.TRUE.equals(task.getRetryEnabled()));
+        int retryInterval = task.getRetryIntervalMinutes() == null ? 5 : task.getRetryIntervalMinutes();
+        if (retryInterval < 1 || retryInterval > 1440) {
+            throw new IllegalArgumentException("失败重试间隔应为 1-1440 分钟");
+        }
+        task.setRetryIntervalMinutes(retryInterval);
+        int retryMaxTimes = task.getRetryMaxTimes() == null ? 3 : task.getRetryMaxTimes();
+        if (retryMaxTimes < 1 || retryMaxTimes > 10) {
+            throw new IllegalArgumentException("最多重试次数应为 1-10 次");
+        }
+        task.setRetryMaxTimes(retryMaxTimes);
+
         repository.findByName(name).ifPresent(existing -> {
             if (ignoreId == null || !existing.getId().equals(ignoreId)) {
                 throw new IllegalArgumentException("任务名称已存在：" + name);
@@ -290,6 +308,10 @@ public class DynamicTaskScheduler implements ApplicationRunner {
         if (future != null) {
             future.cancel(false);
         }
+        ScheduledFuture<?> retry = retryFutures.remove(taskId);
+        if (retry != null) {
+            retry.cancel(false);
+        }
     }
 
     /**
@@ -303,6 +325,13 @@ public class DynamicTaskScheduler implements ApplicationRunner {
      * 执行任务，记录运行日志与状态，并按配置推送结果。
      */
     private void doExecute(long taskId) {
+        doExecute(taskId, 0);
+    }
+
+    /**
+     * 执行任务；retryAttempt 为当前是第几次重试，0 表示定时或手动触发的首次执行。
+     */
+    private void doExecute(long taskId, int retryAttempt) {
         if (!running.add(taskId)) {
             log.warn("任务 [{}] 上一次执行尚未结束，本次跳过", taskId);
             return;
@@ -310,10 +339,15 @@ public class DynamicTaskScheduler implements ApplicationRunner {
         LocalDateTime startedAt = LocalDateTime.now();
         ScheduledTask task = null;
         long logId = 0L;
+        boolean retryScheduled = false;
         try {
             task = repository.findById(taskId).orElse(null);
             if (task == null) {
                 cancel(taskId);
+                return;
+            }
+            if (retryAttempt > 0 && Boolean.FALSE.equals(task.getEnabled())) {
+                log.info("任务 [{}] 已停用，取消待执行的重试", task.getName());
                 return;
             }
             logId = repository.insertLog(taskId, startedAt);
@@ -324,27 +358,85 @@ public class DynamicTaskScheduler implements ApplicationRunner {
             String pushStatus = pushResult(task, execution);
             long cost = Duration.between(startedAt, LocalDateTime.now()).toMillis();
             String suffix = "（" + pushStatus + "，" + cost + " ms）";
+            // 重试执行时在本次结果中标注是第几次重试
+            String attemptNote = attemptNote(task, retryAttempt);
             // 任务卡片只展示摘要，执行日志完整保存本次输出
-            String summary = truncate(result, 400) + suffix;
+            String summary = truncate(result, 400) + attemptNote + suffix;
             repository.markFinished(taskId, "SUCCESS", summary);
-            repository.finishLog(logId, "SUCCESS", result + "\n\n" + suffix, LocalDateTime.now());
+            repository.finishLog(logId, "SUCCESS", result + attemptNote + "\n\n" + suffix, LocalDateTime.now());
             log.info("任务 [{}] 执行成功，{}", task.getName(), pushStatus);
         } catch (Throwable e) {
             String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            log.error("任务 [{}] 执行失败", task == null ? taskId : task.getName(), e);
+            log.error("任务 [{}] 执行失败{}", task == null ? taskId : task.getName(),
+                    retryAttempt > 0 ? "（重试第 " + retryAttempt + " 次）" : "", e);
+            String retryNote = retryNote(task, retryAttempt);
+            String attemptNote = attemptNote(task, retryAttempt);
             try {
-                repository.markFinished(taskId, "FAILED", truncate(message, 400));
+                repository.markFinished(taskId, "FAILED", truncate(message + attemptNote + retryNote, 400));
                 if (logId > 0) {
-                    repository.finishLog(logId, "FAILED", message, LocalDateTime.now());
+                    repository.finishLog(logId, "FAILED", message + attemptNote + retryNote,
+                            LocalDateTime.now());
+                }
+                if (!retryNote.isEmpty()) {
+                    int interval = Math.max(1, task.getRetryIntervalMinutes() == null
+                            ? 1 : task.getRetryIntervalMinutes());
+                    scheduleRetry(taskId, retryAttempt + 1, interval);
+                    // 下次执行时间跟随重试时间展示，避免仍显示 cron 的下一次时间
+                    LocalDateTime retryAt = LocalDateTime.now().plusMinutes(interval);
+                    repository.updateNextRunAt(taskId, retryAt);
+                    task.setNextRunAt(retryAt);
+                    retryScheduled = true;
                 }
             } catch (Exception ex) {
                 log.warn("记录任务 [{}] 失败状态时出错：{}", taskId, ex.getMessage());
             }
         } finally {
             running.remove(taskId);
-            if (task != null && !Boolean.FALSE.equals(task.getEnabled())) {
+            // 已安排重试时保留重试时间，不再被 cron 的下次执行时间覆盖
+            if (!retryScheduled && task != null && !Boolean.FALSE.equals(task.getEnabled())) {
                 updateNextRunAt(task);
             }
+        }
+    }
+
+    /**
+     * 失败后的重试提示；未开启重试、任务已停用或已达上限时返回空串。
+     * 只描述后续动作，重试次数由本次执行结果中的 {@link #attemptNote} 标注。
+     */
+    private String retryNote(ScheduledTask task, int retryAttempt) {
+        if (task == null || Boolean.FALSE.equals(task.getEnabled())
+                || !Boolean.TRUE.equals(task.getRetryEnabled())) {
+            return "";
+        }
+        int maxTimes = task.getRetryMaxTimes() == null ? 0 : task.getRetryMaxTimes();
+        if (retryAttempt >= maxTimes) {
+            return "";
+        }
+        int interval = Math.max(1, task.getRetryIntervalMinutes() == null ? 1 : task.getRetryIntervalMinutes());
+        return "；将在 " + interval + " 分钟后重试";
+    }
+
+    /**
+     * 本次执行的重试序号标记；首次正常执行返回空串。
+     */
+    private String attemptNote(ScheduledTask task, int retryAttempt) {
+        if (retryAttempt <= 0) {
+            return "";
+        }
+        int maxTimes = task == null || task.getRetryMaxTimes() == null
+                ? retryAttempt : task.getRetryMaxTimes();
+        return "（重试第 " + retryAttempt + "/" + maxTimes + " 次）";
+    }
+
+    /**
+     * 延迟提交一次重试执行；任务停用或删除后由执行入口自行跳过。
+     */
+    private void scheduleRetry(long taskId, int nextAttempt, int intervalMinutes) {
+        ScheduledFuture<?> future = taskScheduler.schedule(
+                () -> doExecute(taskId, nextAttempt),
+                Instant.now().plus(Duration.ofMinutes(intervalMinutes)));
+        if (future != null) {
+            retryFutures.put(taskId, future);
         }
     }
 

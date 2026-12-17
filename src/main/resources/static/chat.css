@@ -81,6 +81,22 @@ header {
   font-size:12px;
   color:#637384;
 }
+/* 主界面 Token 状态提示：存在过期/无效 Token 时红色高亮 */
+.connection a.auth-invalid {
+  color:#b42318;
+  font-weight:600;
+}
+.auth-warning {
+  padding:2px 8px;
+  border:1px solid #f5c2bd;
+  border-radius:10px;
+  background:#fdecea;
+  color:#b42318;
+  font-size:12px;
+  font-weight:600;
+  white-space:nowrap;
+  cursor:pointer;
+}
 main {
   display:grid;
   grid-template-columns:320px minmax(320px,1fr) 340px;
@@ -2114,6 +2130,29 @@ pre {
 }
 .auth-row-expiry {
   font-size: 11px;
+  color: #8a97a5;
+}
+/* 过期 / 无效 Token：整行红色高亮 */
+.auth-row.invalid {
+  background: #fff2f0;
+  border-left: 3px solid #d92d20;
+}
+.auth-row.invalid .auth-row-category,
+.auth-row.invalid .auth-row-token,
+.auth-row.invalid .auth-row-expiry {
+  color: #b42318;
+}
+.auth-row-status {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #246a5b;
+}
+.auth-row-status.expired,
+.auth-row-status.invalid {
+  color: #b42318;
+}
+.auth-row-status.empty {
   color: #8a97a5;
 }
 .auth-row-actions {

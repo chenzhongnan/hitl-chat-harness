@@ -71,7 +71,22 @@ public class AuthConfigController {
         String token = config == null ? null : config.token();
         view.put("token", token);
         view.put("tokenExpiresAt", AuthTokenService.jwtExpirationMillis(token));
+        view.put("tokenStatus", tokenStatus(token));
         return view;
+    }
+
+    /**
+     * Token 状态：EMPTY=未设置，EXPIRED=已过期，INVALID=存在但无法解析有效期，VALID=可用。
+     */
+    private static String tokenStatus(String token) {
+        if (!StringUtils.hasText(token)) {
+            return "EMPTY";
+        }
+        Long expiresAt = AuthTokenService.jwtExpirationMillis(token);
+        if (expiresAt == null) {
+            return "INVALID";
+        }
+        return expiresAt <= System.currentTimeMillis() ? "EXPIRED" : "VALID";
     }
 
     /**

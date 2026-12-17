@@ -106,6 +106,21 @@ public class ScheduledTask {
      */
     private String notifySessionId;
 
+    /**
+     * 是否启用失败重试
+     */
+    private Boolean retryEnabled = false;
+
+    /**
+     * 失败重试间隔（分钟）
+     */
+    private Integer retryIntervalMinutes = 5;
+
+    /**
+     * 最多重试次数（不含首次执行）
+     */
+    private Integer retryMaxTimes = 3;
+
     private Boolean enabled = true;
 
     /**

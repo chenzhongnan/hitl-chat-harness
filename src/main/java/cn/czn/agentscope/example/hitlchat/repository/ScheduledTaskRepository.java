@@ -33,8 +33,8 @@ import java.util.Optional;
 public class ScheduledTaskRepository {
 
     private static final String TASK_COLUMNS = "id, name, target_type, handler, purpose, cron, zone, params,"
-            + " notify_user_id, notify_session_id, enabled, last_run_at,"
-            + " last_status, last_message, next_run_at, created_at, updated_at";
+            + " notify_user_id, notify_session_id, retry_enabled, retry_interval_minutes, retry_max_times,"
+            + " enabled, last_run_at, last_status, last_message, next_run_at, created_at, updated_at";
 
     private static final String LOG_COLUMNS = "id, task_id, started_at, finished_at, status, message";
 
@@ -57,6 +57,9 @@ public class ScheduledTaskRepository {
                     + " params TEXT NULL COMMENT '执行参数 JSON',"
                     + " notify_user_id VARCHAR(100) NULL COMMENT '结果推送用户',"
                     + " notify_session_id VARCHAR(200) NULL COMMENT '结果推送会话',"
+                    + " retry_enabled TINYINT(1) NOT NULL DEFAULT 0 COMMENT '失败是否自动重试：1 是，0 否',"
+                    + " retry_interval_minutes INT NOT NULL DEFAULT 5 COMMENT '失败重试间隔（分钟）',"
+                    + " retry_max_times INT NOT NULL DEFAULT 3 COMMENT '最多重试次数',"
                     + " enabled TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用：1 启用，0 停用',"
                     + " last_run_at DATETIME NULL COMMENT '最近执行开始时间',"
                     + " last_status VARCHAR(16) NULL COMMENT '最近执行状态：RUNNING/SUCCESS/FAILED',"
@@ -80,6 +83,15 @@ public class ScheduledTaskRepository {
             ensureColumn("scheduled_task", "notify_session_id",
                     "ALTER TABLE scheduled_task ADD COLUMN notify_session_id VARCHAR(200) NULL"
                             + " COMMENT '结果推送会话' AFTER notify_user_id");
+            ensureColumn("scheduled_task", "retry_enabled",
+                    "ALTER TABLE scheduled_task ADD COLUMN retry_enabled TINYINT(1) NOT NULL DEFAULT 0"
+                            + " COMMENT '失败是否自动重试：1 是，0 否' AFTER notify_session_id");
+            ensureColumn("scheduled_task", "retry_interval_minutes",
+                    "ALTER TABLE scheduled_task ADD COLUMN retry_interval_minutes INT NOT NULL DEFAULT 5"
+                            + " COMMENT '失败重试间隔（分钟）' AFTER retry_enabled");
+            ensureColumn("scheduled_task", "retry_max_times",
+                    "ALTER TABLE scheduled_task ADD COLUMN retry_max_times INT NOT NULL DEFAULT 3"
+                            + " COMMENT '最多重试次数' AFTER retry_interval_minutes");
             jdbcTemplate.execute("CREATE TABLE IF NOT EXISTS scheduled_task_run_log ("
                     + " id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',"
                     + " task_id BIGINT UNSIGNED NOT NULL COMMENT '任务主键',"
@@ -128,8 +140,9 @@ public class ScheduledTaskRepository {
         jdbcTemplate.update(connection -> {
             PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO scheduled_task (name, target_type, handler, purpose, cron, zone, params,"
-                            + " notify_user_id, notify_session_id, enabled)"
-                            + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            + " notify_user_id, notify_session_id, retry_enabled, retry_interval_minutes,"
+                            + " retry_max_times, enabled)"
+                            + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             statement.setString(1, task.getName());
             statement.setString(2, task.getTargetType());
@@ -140,7 +153,10 @@ public class ScheduledTaskRepository {
             statement.setString(7, task.getParams());
             statement.setString(8, task.getNotifyUserId());
             statement.setString(9, task.getNotifySessionId());
-            statement.setBoolean(10, !Boolean.FALSE.equals(task.getEnabled()));
+            statement.setBoolean(10, Boolean.TRUE.equals(task.getRetryEnabled()));
+            statement.setInt(11, task.getRetryIntervalMinutes() == null ? 5 : task.getRetryIntervalMinutes());
+            statement.setInt(12, task.getRetryMaxTimes() == null ? 3 : task.getRetryMaxTimes());
+            statement.setBoolean(13, !Boolean.FALSE.equals(task.getEnabled()));
             return statement;
         }, keyHolder);
         Number key = keyHolder.getKey();
@@ -150,10 +166,14 @@ public class ScheduledTaskRepository {
     public int update(ScheduledTask task) {
         return jdbcTemplate.update(
                 "UPDATE scheduled_task SET name = ?, target_type = ?, handler = ?, purpose = ?, cron = ?, zone = ?,"
-                        + " params = ?, notify_user_id = ?, notify_session_id = ?, enabled = ?"
+                        + " params = ?, notify_user_id = ?, notify_session_id = ?, retry_enabled = ?,"
+                        + " retry_interval_minutes = ?, retry_max_times = ?, enabled = ?"
                         + " WHERE id = ?",
                 task.getName(), task.getTargetType(), task.getHandler(), task.getPurpose(), task.getCron(),
                 task.getZone(), task.getParams(), task.getNotifyUserId(), task.getNotifySessionId(),
+                Boolean.TRUE.equals(task.getRetryEnabled()),
+                task.getRetryIntervalMinutes() == null ? 5 : task.getRetryIntervalMinutes(),
+                task.getRetryMaxTimes() == null ? 3 : task.getRetryMaxTimes(),
                 !Boolean.FALSE.equals(task.getEnabled()), task.getId());
     }
 
@@ -275,6 +295,9 @@ public class ScheduledTaskRepository {
         task.setParams(resultSet.getString("params"));
         task.setNotifyUserId(resultSet.getString("notify_user_id"));
         task.setNotifySessionId(resultSet.getString("notify_session_id"));
+        task.setRetryEnabled(resultSet.getBoolean("retry_enabled"));
+        task.setRetryIntervalMinutes(resultSet.getInt("retry_interval_minutes"));
+        task.setRetryMaxTimes(resultSet.getInt("retry_max_times"));
         task.setEnabled(resultSet.getBoolean("enabled"));
         task.setLastRunAt(toLocalDateTime(resultSet.getTimestamp("last_run_at")));
         task.setLastStatus(resultSet.getString("last_status"));

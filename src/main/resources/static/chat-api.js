@@ -1320,9 +1320,12 @@ function taskRow(task) {
         : task.notifySessionId
             ? `推送 ${task.notifyUserId || '默认用户'} / ${String(task.notifySessionId).slice(0, 8)}`
             : '不推送';
+    const retry = task.retryEnabled
+        ? ` · 失败重试 ${task.retryMaxTimes || 0} 次 / 每 ${task.retryIntervalMinutes || 0} 分钟`
+        : '';
     next.textContent = task.enabled
-        ? `${notify} · ${task.nextRunAt ? `下次 ${formatTaskTime(task.nextRunAt)}` : '待排期'}`
-        : `已停用 · ${notify}`;
+        ? `${notify} · ${task.nextRunAt ? `下次 ${formatTaskTime(task.nextRunAt)}` : '待排期'}${retry}`
+        : `已停用 · ${notify}${retry}`;
     metaLine.appendChild(next);
 
     const lastLine = document.createElement('div');
@@ -1881,6 +1884,9 @@ async function openTaskDialog(task) {
     $('task-interval-unit').value = task && task.intervalUnit ? task.intervalUnit : 'NONE';
     $('task-cron').value = task && task.cron ? task.cron : '';
     $('task-enabled').checked = !task || task.enabled !== false;
+    $('task-retry-enabled').checked = !!(task && task.retryEnabled);
+    $('task-retry-interval').value = task && task.retryIntervalMinutes != null ? task.retryIntervalMinutes : 5;
+    $('task-retry-max').value = task && task.retryMaxTimes != null ? task.retryMaxTimes : 3;
     $('task-target-type').value =
         task && task.targetType === 'HANDLER' ? 'HANDLER' : 'TOOL';
     fillNotifySessionOptions(task);
@@ -1937,6 +1943,9 @@ async function submitTask(event) {
         zone: 'Asia/Shanghai',
         notifyUserId: userId,
         notifySessionId,
+        retryEnabled: $('task-retry-enabled').checked,
+        retryIntervalMinutes: Number($('task-retry-interval').value),
+        retryMaxTimes: Number($('task-retry-max').value),
         enabled: $('task-enabled').checked
     };
     if (!payload.handler) {
@@ -1946,6 +1955,18 @@ async function submitTask(event) {
     }
     if (!payload.purpose) {
         errorBox.textContent = '请填写用途说明，说明该任务要完成什么';
+        errorBox.hidden = false;
+        return;
+    }
+    if (!Number.isInteger(payload.retryIntervalMinutes)
+        || payload.retryIntervalMinutes < 1 || payload.retryIntervalMinutes > 1440) {
+        errorBox.textContent = '失败重试间隔应为 1-1440 分钟';
+        errorBox.hidden = false;
+        return;
+    }
+    if (!Number.isInteger(payload.retryMaxTimes)
+        || payload.retryMaxTimes < 1 || payload.retryMaxTimes > 10) {
+        errorBox.textContent = '最多重试次数应为 1-10 次';
         errorBox.hidden = false;
         return;
     }
@@ -2137,21 +2158,66 @@ function authActionButton(text, onClick) {
     return button;
 }
 
+const AUTH_STATUS_LABEL = { VALID: '有效', EXPIRED: '已过期', INVALID: '无效', EMPTY: '未设置' };
+
+function authStatusOf(item) {
+    if (item && item.tokenStatus) return item.tokenStatus;
+    if (!item || !item.token) return 'EMPTY';
+    if (item.tokenExpiresAt == null) return 'INVALID';
+    return item.tokenExpiresAt <= Date.now() ? 'EXPIRED' : 'VALID';
+}
+
+function authExpiryText(item, status) {
+    if (status === 'EMPTY') return '未设置';
+    if (status === 'INVALID') return '无法解析有效期';
+    return formatAuthExpiry(item?.tokenExpiresAt);
+}
+
+/* 主界面“管理token”旁的状态提示：存在过期或无效 Token 时红色高亮 */
+async function refreshAuthWarning() {
+    const warning = $('auth-warning');
+    const link = $('auth-open');
+    warning.onclick = () => openAuthDialog();
+    try {
+        const response = await fetch('/api/auth-config', { cache: 'no-store' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const configs = await response.json();
+        const invalidCount = configs.filter(item => {
+            const status = authStatusOf(item);
+            return status === 'EXPIRED' || status === 'INVALID';
+        }).length;
+        warning.hidden = invalidCount === 0;
+        warning.textContent = invalidCount > 0 ? `Token 已过期/无效 ${invalidCount} 个` : '';
+        warning.title = invalidCount > 0 ? '点击更新过期或无效的 Token' : '';
+        link.classList.toggle('auth-invalid', invalidCount > 0);
+    } catch (error) {
+        console.error('Token 状态检查失败', error);
+        warning.hidden = true;
+        link.classList.remove('auth-invalid');
+    }
+}
+
 function authRow(item) {
+    const status = authStatusOf(item);
+    const invalid = status === 'EXPIRED' || status === 'INVALID';
     const row = document.createElement('div');
-    row.className = 'auth-row';
+    row.className = invalid ? 'auth-row invalid' : 'auth-row';
 
     const info = document.createElement('div');
     info.className = 'auth-row-info';
     const category = document.createElement('span');
     category.className = 'auth-row-category';
     category.textContent = item.category || '未设置类别';
+    const badge = document.createElement('span');
+    badge.className = `auth-row-status ${status.toLowerCase()}`;
+    badge.textContent = invalid ? `Token ${AUTH_STATUS_LABEL[status]}` : AUTH_STATUS_LABEL[status];
+    category.appendChild(badge);
     const token = document.createElement('span');
     token.className = 'auth-row-token';
     token.textContent = maskToken(item.token);
     const expiry = document.createElement('span');
     expiry.className = 'auth-row-expiry';
-    expiry.textContent = `过期：${formatAuthExpiry(item.tokenExpiresAt)}`;
+    expiry.textContent = `过期：${authExpiryText(item, status)}`;
     info.append(category, token, expiry);
 
     const actions = document.createElement('div');
@@ -2169,6 +2235,15 @@ function authRow(item) {
 function renderAuthList(configs) {
     const list = $('auth-list');
     list.replaceChildren();
+    const invalidCount = configs.filter(item => {
+        const status = authStatusOf(item);
+        return status === 'EXPIRED' || status === 'INVALID';
+    }).length;
+    const tip = $('auth-invalid-tip');
+    tip.hidden = invalidCount === 0;
+    tip.textContent = invalidCount > 0
+        ? `当前有 ${invalidCount} 个过期或无效 Token，请及时更新，否则相关工具与定时任务会执行失败`
+        : '';
     if (!configs.length) {
         const empty = document.createElement('p');
         empty.className = 'auth-empty';
@@ -2222,8 +2297,10 @@ function showAuthForm(mode, item) {
     $('auth-submit').hidden = readonly;
     $('auth-cancel').textContent = readonly ? '关闭' : '取消';
     if (readonly) {
+        const status = authStatusOf(item);
         $('auth-token-status').hidden = false;
-        $('auth-token-status').textContent = `过期时间：${formatAuthExpiry(item?.tokenExpiresAt)}`;
+        $('auth-token-status').textContent =
+            `状态：${AUTH_STATUS_LABEL[status]} · 过期时间：${authExpiryText(item, status)}`;
     }
     if (mode !== 'view') {
         $('auth-token').focus();
@@ -2264,6 +2341,7 @@ async function submitAuth(event) {
         showAuthList();
         await refreshAuthList(true);
         showAuthMessage($('auth-list-message'), '保存成功', false);
+        await refreshAuthWarning();
         const previousUserId = userId;
         await resolveUserId();
         if (userId !== previousUserId) await refreshSessions();
@@ -2287,6 +2365,7 @@ async function deleteAuth(item) {
         }
         await refreshAuthList(true);
         showAuthMessage($('auth-list-message'), '删除成功', false);
+        await refreshAuthWarning();
         const previousUserId = userId;
         await resolveUserId();
         if (userId !== previousUserId) await refreshSessions();
@@ -2420,12 +2499,14 @@ syncTaskFilterCards();
 // 页面加载时立即请求一次 MCP、API、定时任务与工具列表
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
+        refreshAuthWarning();
         loadMcps();
         loadApiTools();
         loadTasks();
         loadTools();
     });
 } else {
+    refreshAuthWarning();
     loadMcps();
     loadApiTools();
     loadTasks();
