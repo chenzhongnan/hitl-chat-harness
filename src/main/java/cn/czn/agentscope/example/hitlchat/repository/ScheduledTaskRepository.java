@@ -36,7 +36,8 @@ public class ScheduledTaskRepository {
             + " notify_user_id, notify_session_id, retry_enabled, retry_interval_minutes, retry_max_times,"
             + " enabled, last_run_at, last_status, last_message, next_run_at, created_at, updated_at";
 
-    private static final String LOG_COLUMNS = "id, task_id, started_at, finished_at, status, message";
+    private static final String LOG_COLUMNS =
+            "id, task_id, started_at, finished_at, status, message, retry_attempt, retry_max_times";
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -99,9 +100,17 @@ public class ScheduledTaskRepository {
                     + " finished_at DATETIME NULL COMMENT '结束时间',"
                     + " status VARCHAR(16) NOT NULL COMMENT '状态：RUNNING/SUCCESS/FAILED',"
                     + " message LONGTEXT NULL COMMENT '执行结果说明',"
+                    + " retry_attempt INT NOT NULL DEFAULT 0 COMMENT '重试序号，0 为正常执行',"
+                    + " retry_max_times INT NOT NULL DEFAULT 0 COMMENT '最多重试次数',"
                     + " PRIMARY KEY (id),"
                     + " KEY idx_scheduled_task_run_log_task (task_id, started_at)"
                     + ") ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = '定时任务执行日志'");
+            ensureColumn("scheduled_task_run_log", "retry_attempt",
+                    "ALTER TABLE scheduled_task_run_log ADD COLUMN retry_attempt INT NOT NULL DEFAULT 0"
+                            + " COMMENT '重试序号，0 为正常执行' AFTER message");
+            ensureColumn("scheduled_task_run_log", "retry_max_times",
+                    "ALTER TABLE scheduled_task_run_log ADD COLUMN retry_max_times INT NOT NULL DEFAULT 0"
+                            + " COMMENT '最多重试次数' AFTER retry_attempt");
             ensureLogMessageLongText();
         } catch (Exception e) {
             log.warn("定时任务表不可用，请先执行 docs/mcp-mysql.sql 中的 scheduled_task 建表语句：{}",
@@ -234,14 +243,18 @@ public class ScheduledTaskRepository {
     /**
      * 新增一条执行日志，状态初始为 RUNNING。
      */
-    public long insertLog(long taskId, LocalDateTime startedAt) {
+    public long insertLog(long taskId, LocalDateTime startedAt, int retryAttempt, int retryMaxTimes) {
         KeyHolder keyHolder = new GeneratedKeyHolder();
         jdbcTemplate.update(connection -> {
             PreparedStatement statement = connection.prepareStatement(
-                    "INSERT INTO scheduled_task_run_log (task_id, started_at, status) VALUES (?, ?, 'RUNNING')",
+                    "INSERT INTO scheduled_task_run_log"
+                            + " (task_id, started_at, status, retry_attempt, retry_max_times)"
+                            + " VALUES (?, ?, 'RUNNING', ?, ?)",
                     Statement.RETURN_GENERATED_KEYS);
             statement.setLong(1, taskId);
             statement.setTimestamp(2, Timestamp.valueOf(startedAt));
+            statement.setInt(3, retryAttempt);
+            statement.setInt(4, retryMaxTimes);
             return statement;
         }, keyHolder);
         Number key = keyHolder.getKey();
@@ -354,6 +367,8 @@ public class ScheduledTaskRepository {
         log.setFinishedAt(toLocalDateTime(resultSet.getTimestamp("finished_at")));
         log.setStatus(resultSet.getString("status"));
         log.setMessage(resultSet.getString("message"));
+        log.setRetryAttempt(resultSet.getInt("retry_attempt"));
+        log.setRetryMaxTimes(resultSet.getInt("retry_max_times"));
         return log;
     }
 

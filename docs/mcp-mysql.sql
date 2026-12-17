@@ -157,6 +157,8 @@ CREATE TABLE IF NOT EXISTS scheduled_task_run_log (
     finished_at DATETIME        NULL COMMENT '结束时间',
     status      VARCHAR(16)     NOT NULL COMMENT '状态：RUNNING/SUCCESS/FAILED',
     message     LONGTEXT        NULL COMMENT '执行结果说明（完整输出，含失败堆栈信息）',
+    retry_attempt   INT         NOT NULL DEFAULT 0 COMMENT '重试序号，0 为正常执行',
+    retry_max_times INT         NOT NULL DEFAULT 0 COMMENT '最多重试次数',
     PRIMARY KEY (id),
     KEY idx_scheduled_task_run_log_task (task_id, started_at)
 ) ENGINE = InnoDB

@@ -27,4 +27,14 @@ public class ScheduledTaskRunLog {
      * 执行结果说明，失败时为异常信息
      */
     private String message;
+
+    /**
+     * 重试序号：0 表示正常执行，1 表示第 1 次重试
+     */
+    private Integer retryAttempt;
+
+    /**
+     * 任务配置的最多重试次数
+     */
+    private Integer retryMaxTimes;
 }

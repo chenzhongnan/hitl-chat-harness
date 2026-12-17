@@ -2080,7 +2080,10 @@ function taskLogRow(log) {
     const finished = log.finishedAt ? formatTaskTime(log.finishedAt, true) : '进行中';
     const title = document.createElement('span');
     title.className = 'task-log-title';
-    title.textContent = `${started} → ${finished} · ${taskStatusText(log.status)}`;
+    const retrySuffix = Number(log.retryAttempt) > 0
+        ? `·（重试第 ${log.retryAttempt}/${log.retryMaxTimes || log.retryAttempt} 次）`
+        : '';
+    title.textContent = `${started} → ${finished} · ${taskStatusText(log.status)}${retrySuffix}`;
     head.append(title);
     const message = document.createElement('div');
     message.className = 'task-log-message';

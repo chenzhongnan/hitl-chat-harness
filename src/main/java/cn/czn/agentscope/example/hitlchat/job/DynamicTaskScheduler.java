@@ -350,7 +350,8 @@ public class DynamicTaskScheduler implements ApplicationRunner {
                 log.info("任务 [{}] 已停用，取消待执行的重试", task.getName());
                 return;
             }
-            logId = repository.insertLog(taskId, startedAt);
+            logId = repository.insertLog(taskId, startedAt, Math.max(0, retryAttempt),
+                    task.getRetryMaxTimes() == null ? 0 : Math.max(0, task.getRetryMaxTimes()));
             repository.markRunning(taskId, startedAt);
 
             ExecutionResult execution = executeTarget(task);
